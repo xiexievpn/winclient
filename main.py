@@ -1439,6 +1439,7 @@ def on_chk_change(*args):
 def _get_create_no_window_flag():
     return getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+
 def _ensure_singbox_job_object():
     global _singbox_job_handle
     if _singbox_job_handle is not None:
@@ -1459,6 +1460,7 @@ def _ensure_singbox_job_object():
     except Exception:
         return None
 
+
 def assign_singbox_to_job(proc):
     if proc is None or win32job is None:
         return False
@@ -1474,6 +1476,7 @@ def assign_singbox_to_job(proc):
         pass
     return False
 
+
 def _is_our_win_proxy_server(server):
     s = str(server or "").strip().lower()
     if not s:
@@ -1486,6 +1489,7 @@ def _is_our_win_proxy_server(server):
         if addr in ("127.0.0.1:1080", "127.0.0.1:10808", "127.0.0.1:10809"):
             return True
     return False
+
 
 def _clear_legacy_win_proxy():
     if winreg is None:
@@ -1506,6 +1510,7 @@ def _clear_legacy_win_proxy():
     except Exception:
         pass
 
+
 def _has_win_proxy_residue():
     if winreg is None:
         return False
@@ -1523,6 +1528,7 @@ def _has_win_proxy_residue():
     except Exception:
         return False
 
+
 def _has_win_singbox_process():
     try:
         res = subprocess.run(
@@ -1537,6 +1543,7 @@ def _has_win_singbox_process():
         return res.returncode == 0 and "sing-box.exe" in (res.stdout or "").lower()
     except Exception:
         return False
+
 
 def _has_win_tun_adapter():
     try:
@@ -1553,10 +1560,12 @@ def _has_win_tun_adapter():
     except Exception:
         return False
 
+
 def has_win_network_residue():
     if singbox_process is not None and singbox_process.poll() is None:
         return True
     return _has_win_proxy_residue() or _has_win_singbox_process() or _has_win_tun_adapter()
+
 
 def stop_singbox_core(kill_stray=True):
     global singbox_process
@@ -1597,6 +1606,7 @@ def stop_singbox_core(kill_stray=True):
 
         _clear_legacy_win_proxy()
 
+
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _TUN_SYSTEM_STACK_ERROR_MARKERS = (
     "fix windows firewall for system stack",
@@ -1617,8 +1627,10 @@ _TUN_STRICT_ROUTE_WFP_ERROR_MARKERS = (
     "getcurrentprocessappid",
 )
 
+
 def _strip_ansi(text):
     return _ANSI_ESCAPE_RE.sub("", text or "")
+
 
 def _is_tun_system_stack_error(err_detail):
     low = (err_detail or "").lower()
@@ -1628,9 +1640,11 @@ def _is_tun_system_stack_error(err_detail):
         return True
     return False
 
+
 def _is_tun_strict_route_wfp_error(err_detail):
     low = (err_detail or "").lower()
     return any(marker in low for marker in _TUN_STRICT_ROUTE_WFP_ERROR_MARKERS)
+
 
 def _patch_tun_inbound_config(config_path, stack=None, strict_route=None):
     try:
@@ -1658,6 +1672,7 @@ def _patch_tun_inbound_config(config_path, stack=None, strict_route=None):
         return True
     except Exception:
         return False
+
 
 def _launch_singbox_once(singbox_exe, config_path, timeout=15.0):
     global singbox_process
@@ -1718,8 +1733,10 @@ def _launch_singbox_once(singbox_exe, config_path, timeout=15.0):
         singbox_process = proc
         return True, ""
 
-def start_singbox_core(timeout=15.0):
 
+def start_singbox_core(timeout=15.0):
+    # 首次安装 wintun 驱动 + 建 TUN 网卡 + 下发路由可能耗时数秒；早退靠 poll() 立即发现，超时仅兜底真正卡死
+    # 部分 Windows（防火墙服务 MpsSvc 关闭/被第三方安全软件接管/精简系统）下 system/mixed 栈会因 COM 添加规则失败，自动降级为 gvisor
     global active_tun_stack, active_strict_route
 
     singbox_exe = resource_path("sing-box.exe")
@@ -1758,6 +1775,7 @@ def start_singbox_core(timeout=15.0):
 
     raise RuntimeError(last_err or "sing-box failed to start or local port 1080 not ready")
 
+
 def run_login_network_repair():
     script_path = resource_path("repair_on_login.bat")
     if not os.path.exists(script_path):
@@ -1780,6 +1798,7 @@ def run_login_network_repair():
     except Exception as e:
         return False, str(e)
 
+
 def ensure_clean_network_before_login():
     global login_repair_done
     login_repair_done = True
@@ -1787,6 +1806,7 @@ def ensure_clean_network_before_login():
         return True, ""
     stop_singbox_core(kill_stray=True)
     return run_login_network_repair()
+
 
 def cleanup_proxy_silent(final=False):
     global proxy_state, _shutdown_cleanup_done
@@ -1802,9 +1822,12 @@ def cleanup_proxy_silent(final=False):
                 pass
         proxy_state = 0
 
-def register_exit_handlers():
 
+def register_exit_handlers():
+    # Windows GUI 进程收不到 SIGTERM/SIGINT（任务管理器结束为 TerminateProcess），
+    # 异常退出由 Job Object 兜底；这里只覆盖 sys.exit / 正常退出路径
     atexit.register(cleanup_proxy_silent, True)
+
 
 def set_general_proxy(show_success_msg=True):
     global proxy_state, config_ready, current_protocol
@@ -1878,6 +1901,7 @@ def connection_watchdog_thread(uuid):
                     fetch_subscription(uuid, from_watchdog=True)
                     time.sleep(15)
 
+
 def show_main_window(uuid):
     global window, btn_general_proxy, btn_close_proxy, chk_autostart, current_uuid, region_label, protocol_label, login_repair_done
     current_uuid = uuid
@@ -1941,6 +1965,7 @@ def show_main_window(uuid):
     window.attributes('-topmost', False)
     window.mainloop()
 
+
 def on_remember_changed(*args):
     if not chk_remember.get():
         remove_uuid_file()
@@ -1961,6 +1986,7 @@ def check_login():
             messagebox.showerror("Error", msg)
     except Exception as e:
         messagebox.showerror("Error", f"{get_message('connection_error')}: {e}")
+
 
 def main():
     global login_window, entry_uuid, chk_remember
@@ -1995,6 +2021,7 @@ def main():
         check_login()
 
     login_window.mainloop()
+
 
 if __name__ == "__main__":
     main()
