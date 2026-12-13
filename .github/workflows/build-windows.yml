@@ -47,9 +47,14 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $ver = python -c "import re; m = re.search(r'CURRENT_VERSION\s*=\s*[\"\x27]([^\"\x27]+)[\"\x27]', open('main.py', encoding='utf-8').read()); assert m; print(m.group(1))"
-          $ver = $ver.Trim()
-          $parts = $ver.Split('.')
+          $ErrorActionPreference = 'Stop'
+          $content = Get-Content -Path 'main.py' -Raw -Encoding utf8
+          $m = [regex]::Match($content, 'CURRENT_VERSION\s*=\s*["'']([^"'']+)["'']')
+          if (-not $m.Success) {
+            throw "Failed to parse CURRENT_VERSION from main.py"
+          }
+          $ver = $m.Groups[1].Value.Trim()
+          $parts = @($ver.Split('.'))
           while ($parts.Count -lt 4) { $parts += '0' }
           $msixVer = ($parts[0..3] -join '.')
           "app_version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
