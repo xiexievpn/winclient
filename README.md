@@ -1,11 +1,31 @@
-Xiexie VPN – https://xiexievpn.com
+# Xiexie VPN — Windows Client
 
-You can use PyInstaller to convert the above code into an EXE file for the Windows client of Xiexie VPN:
+Official Windows client for [Xiexie VPN](https://xiexievpn.com), powered by `sing-box` (VLESS + Reality & Hysteria 2).
 
-Install Python 3 environment, download and install directly from the official website https://www.python.org/downloads/, be sure to check "Add Python to PATH" during installation
+## Packaging & Security Highlights
 
-In Windows CMD as an administrator, switch to the source code directory, then run the following command:
+- **Non-admin System Proxy mode by default:** Works immediately without a UAC elevation prompt using native `winreg` + WinINet refresh. Optional **TUN Global Mode** is available on direct-download builds via explicit user confirmation.
+- **Microsoft Store MSIX Ready (`msix/`):** Clean Desktop Bridge (`runFullTrust`) MSIX packaging for $0 Microsoft-hosted Store signing (eliminating SmartScreen warnings). See [msix/README.md](msix/README.md) for the 3-step Partner Center upload guide.
+- **AV-Clean Build:** Uses PyInstaller `--onedir` with `upx=False` (no UPX packer, no VBS/JScript droppers, and no PowerShell script-policy bypass wrappers).
+- **Hardened Self-Updater:** Disabled completely in Microsoft Store MSIX builds; direct-download builds enforce a strict HTTPS domain allowlist, SHA-256 verification (fail-closed), and explicit user confirmation.
+- **Verifiable CI Pipeline:** `.github/workflows/build-windows.yml` pins all upstream binaries (`sing-box`, `wintun`, `geoip-cn.srs`, `geosite-cn.srs`) by SHA-256, builds Portable ZIP + Inno Setup Installer + unsigned `.msix`, outputs `SHA256SUMS.txt`, and generates SLSA provenance attestations via `actions/attest@v4`.
 
-curl -L -o sing-box.zip https://github.com/SagerNet/sing-box/releases/download/v1.10.7/sing-box-1.10.7-windows-amd64.zip && tar -xf sing-box.zip && copy sing-box-1.10.7-windows-amd64\sing-box.exe . && curl -L -o wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip && tar -xf wintun.zip && copy wintun\bin\amd64\wintun.dll . && curl -L -o geoip-cn.srs https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs && curl -L -o geosite-cn.srs https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs && curl https://bootstrap.pypa.io/get-pip.py -o get-pip.py && python get-pip.py && pip install -r requirements.txt && pyinstaller xiexievpn.spec && rmdir /s /q sing-box-1.10.7-windows-amd64 wintun && del sing-box.zip wintun.zip get-pip.py sing-box.exe wintun.dll geoip-cn.srs geosite-cn.srs
+## Local Build (Windows)
 
-The EXE file will be generated at: dist/
+1. Install Python 3.11+ (with "Add Python to PATH").
+2. Install Python dependencies:
+   ```powershell
+   pip install -r requirements.txt
+   ```
+3. Download and verify pinned `sing-box.exe`, `wintun.dll`, `geoip-cn.srs`, and `geosite-cn.srs` (matching the pinned versions and SHA-256 checksums in `.github/workflows/build-windows.yml`).
+4. Build the clean `--onedir` distribution (no UPX):
+   ```powershell
+   pyinstaller --clean --noconfirm xiexievpn.spec
+   ```
+   Output directory: `dist/xiexievpn/`
+
+## Running Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```

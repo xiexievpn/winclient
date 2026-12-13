@@ -1,15 +1,28 @@
-import tkinter as tk
-from tkinter import messagebox, Menu, ttk
+try:
+    import tkinter as tk
+    from tkinter import messagebox, Menu, ttk
+except ImportError:
+    tk = None
+    messagebox = None
+    Menu = None
+    ttk = None
 import subprocess, os, sys, ctypes
+import hashlib
+import hmac
 import requests
 from requests.adapters import HTTPAdapter
 import json
 import webbrowser
 import platform
 import urllib.parse
-import win32event
-import win32api
-import winerror
+try:
+    import win32event
+    import win32api
+    import winerror
+except ImportError:
+    win32event = None
+    win32api = None
+    winerror = None
 try:
     import win32job
 except ImportError:
@@ -38,6 +51,25 @@ API_ENDPOINTS = [
     "https://payapi.xiexievpn.com",
     "https://vvv.xiexievpn.com"
 ]
+UPDATE_MANIFEST_URL = "https://xiexievpn.com/cn/win/version.json"
+ALLOWED_UPDATE_HOSTS = frozenset({
+    "xiexievpn.com",
+    "www.xiexievpn.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+})
+ALLOWED_GITHUB_OWNER = "xiexievpn"
+SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+MSIX_MARKER_FILENAME = "msix_store_build.flag"
+WIN_SYSTEM_PROXY_ADDR = "127.0.0.1:1080"
+WIN_PROXY_OVERRIDE = (
+    "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;"
+    "172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;"
+    "172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>;*.xiexievpn.com;xiexievpn.com"
+)
+WIN_AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+WIN_AUTOSTART_VALUE_NAME = "XiexieVPN"
+SINGLE_INSTANCE_MUTEX_NAME = "XieXieVPN_SingleInstance_Mutex"
 
 proxy_state = 0
 is_manual_switching = False
@@ -48,9 +80,12 @@ current_protocol = None
 window = None
 config_ready = False
 protocol_label = None
+mode_label = None
+chk_tun_mode = None
 penalized_protocol = None
 penalty_until = 0
 current_node_url = None
+last_proxy_outbound = None
 login_repair_done = False
 is_updating = False
 singbox_process = None
@@ -58,6 +93,7 @@ _singbox_job_handle = None
 _singbox_lock = threading.Lock()
 _cleanup_lock = threading.Lock()
 _shutdown_cleanup_done = False
+active_use_tun = False
 active_tun_stack = "mixed"
 active_strict_route = True
 mutex = None
@@ -107,17 +143,36 @@ def load_language():
         lang_data["protocol_label"] = "Protocol"
     if "protocol_auto" not in lang_data:
         lang_data["protocol_auto"] = "Auto"
+    if "tun_mode" not in lang_data:
+        lang_data["tun_mode"] = "TUN Global Mode (Admin)"
+    if "mode_label" not in lang_data:
+        lang_data["mode_label"] = "Mode"
+    if "mode_system_proxy" not in lang_data:
+        lang_data["mode_system_proxy"] = "System Proxy (No Admin)"
+    if "mode_tun_admin" not in lang_data:
+        lang_data["mode_tun_admin"] = "TUN Global Mode (Admin)"
+    if "mode_store_edition" not in lang_data:
+        lang_data["mode_store_edition"] = "System Proxy (Store Edition)"
     msgs = lang_data.get("messages", {})
-    if "speed_testing" not in msgs:
-        msgs["speed_testing"] = "Speed testing..."
-    if "speed_test_failed" not in msgs:
-        msgs["speed_test_failed"] = "Speed test failed"
-    if "degrading" not in msgs:
-        msgs["degrading"] = "Network blocked, smart fallback..."
-    if "repairing_network" not in msgs:
-        msgs["repairing_network"] = "Resetting system network..."
-    if "repair_failed" not in msgs:
-        msgs["repair_failed"] = "Network self-repair failed. Startup will continue."
+    default_msgs = {
+        "speed_testing": "Speed testing...",
+        "speed_test_failed": "Speed test failed",
+        "degrading": "Network blocked, smart fallback...",
+        "repairing_network": "Resetting system network...",
+        "repair_failed": "Network self-repair failed. Startup will continue.",
+        "autostart_store_notice": "For Microsoft Store builds, please manage startup under Windows Settings -> Apps -> Startup.",
+        "tun_elevation_title": "Switch to TUN Global Mode",
+        "tun_elevation_msg": "TUN Global Mode requires Administrator privileges.\n\nRelaunch with Administrator privileges now?",
+        "tun_elevation_failed": "Administrator elevation was cancelled or failed. Staying in System Proxy mode.",
+        "update_blocked_url": "Blocked untrusted update URL. Please download manually from https://xiexievpn.com.",
+        "update_missing_sha256": "Update manifest is missing a valid SHA-256 checksum. Automatic update was blocked for security.",
+        "update_sha256_mismatch": "Downloaded update failed SHA-256 verification and was deleted.",
+        "update_verified_launch": "Update passed SHA-256 verification. Close Xiexie VPN and launch the installer now?",
+        "update_zip_ready": "Update archive passed SHA-256 verification and was saved to:\n{path}",
+    }
+    for k, v in default_msgs.items():
+        if k not in msgs:
+            msgs[k] = v
     lang_data["messages"] = msgs
 
 def get_text(key):
@@ -126,33 +181,97 @@ def get_text(key):
 def get_message(key):
     return lang_data.get("messages", {}).get(key, key)
 
+def get_exe_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
 def resource_path(relative_path):
     if hasattr(sys, '_MEIPASS'):
-        base_path = sys._MEIPASS
-    else:
-        base_path = os.path.dirname(os.path.abspath(__file__))
+        candidate = os.path.join(sys._MEIPASS, relative_path)
+        if os.path.exists(candidate):
+            return candidate
+        exe_candidate = os.path.join(get_exe_dir(), relative_path)
+        if os.path.exists(exe_candidate):
+            return exe_candidate
+        return candidate
+    base_path = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base_path, relative_path)
 
-def is_admin():
-    try:
-        return ctypes.windll.shell32.IsUserAnAdmin()
-    except:
+def get_persistent_path(filename):
+    if platform.system() == "Windows":
+        appdata = os.getenv('APPDATA') or os.path.expanduser("~")
+        folder = os.path.join(appdata, "XieXieVPN")
+    else:
+        home = os.path.expanduser("~")
+        folder = os.path.join(home, ".XieXieVPN")
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, filename)
+
+def get_config_path():
+    # Write runtime config.json into user-writable AppData instead of the install directory
+    # so MSIX Store packages and Program Files installs work cleanly without admin privileges.
+    return get_persistent_path("config.json")
+
+def is_msix_package():
+    """Detect whether the app is running inside a Microsoft Store MSIX package."""
+    env_flag = os.environ.get("WINDOWS_STORE_BUILD", "").strip().lower()
+    if env_flag in ("1", "true", "yes"):
+        return True
+    if env_flag in ("0", "false", "no"):
         return False
 
-def ensure_admin_and_single_instance():
-    global mutex
-    if not is_admin():
-        ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, " ".join(sys.argv), None, 1)
-        sys.exit(0)
+    for base in (get_exe_dir(), getattr(sys, "_MEIPASS", None)):
+        if base and os.path.exists(os.path.join(base, MSIX_MARKER_FILENAME)):
+            return True
 
-    load_language()
+    if sys.platform != "win32":
+        return False
 
-    mutex_name = "XieXieVPN_SingleInstance_Mutex"
     try:
-        mutex = win32event.CreateMutex(None, False, mutex_name)
+        length = ctypes.c_uint32(0)
+        rc = ctypes.windll.kernel32.GetCurrentPackageFullName(ctypes.byref(length), None)
+        if rc == 0:
+            return True
+        if rc == 122 and length.value > 0:  # ERROR_INSUFFICIENT_BUFFER
+            buf = ctypes.create_unicode_buffer(length.value)
+            rc2 = ctypes.windll.kernel32.GetCurrentPackageFullName(ctypes.byref(length), buf)
+            return rc2 == 0
+        return False  # APPMODEL_ERROR_NO_PACKAGE (15700) or other non-packaged state
+    except Exception:
+        return False
+
+def is_admin():
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+def init_runtime_mode():
+    """Default to non-admin System Proxy mode; enable TUN only if direct build is already elevated."""
+    global active_use_tun
+    if is_msix_package():
+        active_use_tun = False
+        return
+    requested_tun = ("--tun-mode" in sys.argv) or load_tun_mode_state()
+    active_use_tun = bool(requested_tun and is_admin())
+
+def ensure_single_instance():
+    global mutex
+    load_language()
+    init_runtime_mode()
+
+    if win32event is None or win32api is None or winerror is None:
+        return
+
+    try:
+        mutex = win32event.CreateMutex(None, False, SINGLE_INSTANCE_MUTEX_NAME)
         last_error = win32api.GetLastError()
         if last_error == winerror.ERROR_ALREADY_EXISTS:
-            messagebox.showwarning(get_text("login_title"), get_message("already_running"))
+            if messagebox is not None:
+                messagebox.showwarning(get_text("login_title"), get_message("already_running"))
             sys.exit(0)
     except Exception:
         pass
@@ -168,24 +287,144 @@ def compare_versions(version1, version2):
             if v1_parts[i] < v2_parts[i]: return -1
             elif v1_parts[i] > v2_parts[i]: return 1
         return 0
-    except:
+    except Exception:
         return 0
 
-def _validate_pe_file(local_path, expected_size=None):
+def is_allowed_update_url(url):
+    """Strictly validate update URLs against the trusted HTTPS domain/prefix allowlist."""
+    if not isinstance(url, str) or not url:
+        return False
+    if url != url.strip():
+        return False
+    if "\\" in url or any(ord(ch) <= 32 or ord(ch) == 127 for ch in url):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except Exception:
+        return False
+
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
+
+    host = (parsed.hostname or "").lower()
+    if not host or host.endswith("."):
+        return False
+
+    raw_path = parsed.path or ""
+    if not raw_path.startswith("/") or len(raw_path) <= 1:
+        return False
+    unquoted_path = urllib.parse.unquote(raw_path)
+    if "\\" in unquoted_path or any(ord(ch) <= 31 or ord(ch) == 127 for ch in unquoted_path):
+        return False
+
+    raw_segments = [seg for seg in raw_path.split("/") if seg]
+    decoded_segments = [seg for seg in unquoted_path.split("/") if seg]
+    if any(seg in (".", "..") for seg in raw_segments) or any(seg in (".", "..") for seg in decoded_segments):
+        return False
+
+    if host in ALLOWED_UPDATE_HOSTS:
+        return True
+    if host == "github.com":
+        return (
+            len(raw_segments) >= 2
+            and len(decoded_segments) >= 2
+            and raw_segments[0].lower() == ALLOWED_GITHUB_OWNER
+            and decoded_segments[0].lower() == ALLOWED_GITHUB_OWNER
+        )
+    return False
+
+def resolve_allowed_redirect(current_url, location):
+    """Resolve an HTTP redirect Location header and verify it stays within the allowlist."""
+    if not isinstance(location, str) or not location.strip():
+        return None
+    next_url = urllib.parse.urljoin(current_url, location.strip())
+    if not is_allowed_update_url(next_url):
+        return None
+    return next_url
+
+def is_valid_sha256_hex(value):
+    return isinstance(value, str) and bool(SHA256_HEX_RE.fullmatch(value.strip()))
+
+def compute_file_sha256(local_path):
+    digest = hashlib.sha256()
+    with open(local_path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest().lower()
+
+def verify_file_sha256(local_path, expected_sha256):
+    """Verify SHA-256 digest of a downloaded file; fails closed on missing/malformed/mismatched hash."""
+    if not is_valid_sha256_hex(expected_sha256):
+        return False, "missing_or_invalid_sha256", ""
+    if not local_path or not os.path.isfile(local_path):
+        return False, "file_missing", ""
+    try:
+        actual = compute_file_sha256(local_path)
+    except Exception:
+        return False, "read_error", ""
+    expected = expected_sha256.strip().lower()
+    if hmac.compare_digest(actual, expected):
+        return True, "ok", actual
+    return False, "sha256_mismatch", actual
+
+def _validate_update_binary(local_path, target_url="", expected_size=None):
     try:
         if not os.path.exists(local_path):
             return False
         actual_size = os.path.getsize(local_path)
         if expected_size and actual_size != expected_size:
             return False
-        if actual_size < 1024 * 1024:
+        if actual_size < 64 * 1024:
             return False
+        path_lower = urllib.parse.urlsplit(target_url).path.lower() if target_url else local_path.lower()
         with open(local_path, 'rb') as f:
-            return f.read(2) == b'MZ'
+            header = f.read(4)
+        if path_lower.endswith(".zip"):
+            return header == b'PK\x03\x04'
+        return header[:2] == b'MZ'
     except Exception:
         return False
 
-def download_file(url, local_path, progress_callback=None):
+def _resolve_download_url(session, start_url, no_proxy, max_redirects=5):
+    """Follow HTTP redirects manually, enforcing the HTTPS allowlist at every hop."""
+    if not is_allowed_update_url(start_url):
+        return None
+    current_url = start_url
+    for _ in range(max_redirects):
+        with session.get(
+            current_url,
+            headers={"Range": "bytes=0-0", "Accept-Encoding": "identity"},
+            stream=True,
+            timeout=(8, 15),
+            proxies=no_proxy,
+            allow_redirects=False
+        ) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                next_url = resolve_allowed_redirect(current_url, resp.headers.get("Location"))
+                if not next_url:
+                    return None
+                current_url = next_url
+                continue
+            return current_url
+    return None
+
+def download_file(url, local_path, progress_callback=None, expected_sha256=None):
+    if not is_allowed_update_url(url):
+        return False
+    if expected_sha256 is not None and not is_valid_sha256_hex(expected_sha256):
+        return False
+
     no_proxy = {"http": None, "https": None}
     chunk_span = 2 * 1024 * 1024
     read_block = 65536
@@ -195,25 +434,47 @@ def download_file(url, local_path, progress_callback=None):
     session.trust_env = False
     adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
     session.mount("https://", adapter)
-    session.mount("http://", adapter)
+
+    def _cleanup_partial():
+        try:
+            if os.path.exists(local_path):
+                os.remove(local_path)
+        except Exception:
+            pass
+
+    def _post_verify(expected_size=None):
+        if not _validate_update_binary(local_path, target_url=url, expected_size=expected_size):
+            _cleanup_partial()
+            return False
+        if expected_sha256 is not None:
+            ok_hash, _, _ = verify_file_sha256(local_path, expected_sha256)
+            if not ok_hash:
+                _cleanup_partial()
+                return False
+        return True
 
     try:
+        resolved_url = _resolve_download_url(session, url, no_proxy)
+        if not resolved_url or not is_allowed_update_url(resolved_url):
+            return False
+
         total_size = 0
         supports_range = False
         try:
             with session.get(
-                url,
+                resolved_url,
                 headers={"Range": "bytes=0-0", "Accept-Encoding": "identity"},
                 stream=True,
                 timeout=(8, 15),
-                proxies=no_proxy
+                proxies=no_proxy,
+                allow_redirects=False
             ) as probe:
                 if probe.status_code == 206:
                     cr = probe.headers.get("Content-Range", "")
                     if "/" in cr:
-                        total_Part = cr.split("/")[-1].strip()
-                        if total_Part.isdigit():
-                            total_size = int(total_Part)
+                        total_part = cr.split("/")[-1].strip()
+                        if total_part.isdigit():
+                            total_size = int(total_part)
                             supports_range = total_size > chunk_span
         except Exception:
             pass
@@ -243,14 +504,15 @@ def download_file(url, local_path, progress_callback=None):
                             buf = bytearray()
                             try:
                                 with session.get(
-                                    url,
+                                    resolved_url,
                                     headers={
                                         "Range": f"bytes={start}-{end}",
                                         "Accept-Encoding": "identity"
                                     },
                                     stream=True,
                                     timeout=(8, 25),
-                                    proxies=no_proxy
+                                    proxies=no_proxy,
+                                    allow_redirects=False
                                 ) as resp:
                                     if resp.status_code != 206:
                                         raise RuntimeError(f"HTTP {resp.status_code}")
@@ -290,25 +552,22 @@ def download_file(url, local_path, progress_callback=None):
                         for fut in futures:
                             fut.result()
 
-                if _validate_pe_file(local_path, total_size):
+                if _post_verify(expected_size=total_size):
                     return True
             except Exception:
-                try:
-                    if os.path.exists(local_path):
-                        os.remove(local_path)
-                except Exception:
-                    pass
+                _cleanup_partial()
 
         for attempt in range(2):
             try:
                 if progress_callback:
                     progress_callback(0, 0)
                 with session.get(
-                    url,
+                    resolved_url,
                     headers={"Accept-Encoding": "identity"},
                     stream=True,
                     timeout=(10, 30),
-                    proxies=no_proxy
+                    proxies=no_proxy,
+                    allow_redirects=False
                 ) as response:
                     response.raise_for_status()
                     expected_len = int(response.headers.get("Content-Length") or 0)
@@ -321,26 +580,55 @@ def download_file(url, local_path, progress_callback=None):
                             cur_dl += len(chunk)
                             if progress_callback:
                                 progress_callback(cur_dl, expected_len)
-                if _validate_pe_file(local_path, expected_len if expected_len > 0 else None):
+                if _post_verify(expected_size=expected_len if expected_len > 0 else None):
                     return True
             except Exception:
-                try:
-                    if os.path.exists(local_path):
-                        os.remove(local_path)
-                except Exception:
-                    pass
+                _cleanup_partial()
                 if attempt == 0:
                     time.sleep(1)
         return False
     finally:
         session.close()
 
+def _release_single_instance_mutex():
+    global mutex
+    if mutex is not None and win32api is not None:
+        try:
+            win32api.CloseHandle(mutex)
+        except Exception:
+            pass
+    mutex = None
+
+def _exit_for_mandatory_update():
+    try:
+        cleanup_proxy_silent(final=True)
+    except Exception:
+        pass
+    try:
+        if window is not None:
+            window.destroy()
+    except Exception:
+        pass
+    _release_single_instance_mutex()
+    sys.exit(0)
+
+def get_update_manifest_url():
+    if get_system_language() == "zh":
+        return "https://xiexievpn.com/cn/win/version.json"
+    return "https://xiexievpn.com/en/win/version.json"
+
 def check_for_updates():
+    # Microsoft Store MSIX builds are updated automatically by the Store; self-update is prohibited.
+    if is_msix_package():
+        return None
+    manifest_url = get_update_manifest_url()
+    if not is_allowed_update_url(manifest_url):
+        return None
     session = requests.Session()
     session.trust_env = False
     try:
         no_proxy = {"http": None, "https": None}
-        response = session.get("https://xiexievpn.com/cn/win/version.json", timeout=5, proxies=no_proxy)
+        response = session.get(manifest_url, timeout=5, proxies=no_proxy, allow_redirects=False)
         if response.status_code == 200:
             update_info = response.json()
             latest_version = update_info.get("version", "0.0.0")
@@ -355,17 +643,37 @@ def check_for_updates():
         session.close()
     return None
 
-def download_and_replace(download_url=None):
+def download_and_replace(download_url, expected_sha256, is_force=False):
+    """Download, verify SHA-256, and launch verified installer only after explicit user confirmation."""
     global is_updating
+    if is_msix_package():
+        return
+    if not is_allowed_update_url(download_url):
+        if messagebox is not None:
+            messagebox.showerror(get_text("app_title"), get_message("update_blocked_url"))
+        if is_force:
+            _exit_for_mandatory_update()
+        return
+    if not is_valid_sha256_hex(expected_sha256):
+        if messagebox is not None:
+            messagebox.showerror(get_text("app_title"), get_message("update_missing_sha256"))
+        if is_force:
+            _exit_for_mandatory_update()
+        return
+
     is_updating = True
-    target_url = download_url or "https://xiexievpn.com/cn/win/xiexievpn.exe"
+    target_url = download_url.strip()
+    expected_hash = expected_sha256.strip().lower()
+    url_path_lower = urllib.parse.urlsplit(target_url).path.lower()
+    is_zip_pkg = url_path_lower.endswith(".zip")
+    ext = ".zip" if is_zip_pkg else ".exe"
     temp_dir = tempfile.gettempdir()
-    temp_path = os.path.join(temp_dir, 'xiexievpn_new.exe')
+    temp_path = os.path.join(temp_dir, f"xiexievpn_update_{expected_hash[:8]}{ext}")
 
     try:
         download_window = tk.Toplevel(window) if window else tk.Toplevel()
         download_window.title(get_text("app_title"))
-        download_window.geometry("340x120")
+        download_window.geometry("360x130")
         try:
             download_window.iconbitmap(resource_path("favicon.ico"))
         except Exception:
@@ -396,7 +704,12 @@ def download_and_replace(download_url=None):
 
         def worker():
             try:
-                state["ok"] = download_file(target_url, temp_path, progress_callback=on_progress)
+                state["ok"] = download_file(
+                    target_url,
+                    temp_path,
+                    progress_callback=on_progress,
+                    expected_sha256=expected_hash
+                )
             except Exception:
                 state["ok"] = False
             finally:
@@ -418,36 +731,54 @@ def download_and_replace(download_url=None):
                         os.remove(temp_path)
                 except Exception:
                     pass
-                messagebox.showerror("Error", get_message("download_failed"))
+                messagebox.showerror(get_text("app_title"), get_message("download_failed"))
+                if is_force:
+                    _exit_for_mandatory_update()
+                return
+
+            # Defense-in-depth SHA-256 verification right before launching or presenting the artifact.
+            verified_ok, reason, _ = verify_file_sha256(temp_path, expected_hash)
+            if not verified_ok:
+                is_updating = False
+                try:
+                    if os.path.exists(temp_path):
+                        os.remove(temp_path)
+                except Exception:
+                    pass
+                err_key = "update_sha256_mismatch" if reason == "sha256_mismatch" else "download_failed"
+                messagebox.showerror(get_text("app_title"), get_message(err_key))
+                if is_force:
+                    _exit_for_mandatory_update()
+                return
+
+            if is_zip_pkg:
+                is_updating = False
+                msg = get_message("update_zip_ready").format(path=temp_path)
+                messagebox.showinfo(get_text("app_title"), msg)
+                try:
+                    if sys.platform == "win32":
+                        subprocess.Popen(["explorer", "/select,", temp_path], creationflags=_get_create_no_window_flag())
+                except Exception:
+                    pass
+                if is_force:
+                    _exit_for_mandatory_update()
+                return
+
+            if not is_force and not messagebox.askyesno(get_text("app_title"), get_message("update_verified_launch")):
+                is_updating = False
                 return
 
             try:
-                if proxy_state == 1 or singbox_process is not None:
-                    stop_singbox_core()
+                cleanup_proxy_silent(final=True)
             except Exception:
                 pass
+            _release_single_instance_mutex()
 
-            current_exe = sys.executable
-            update_script = os.path.join(temp_dir, 'update_xiexievpn.bat')
-            script_content = f'''@echo off
-for /L %%i in (1,1,10) do (
-    ping 127.0.0.1 -n 2 > nul
-    del /f /q "{current_exe}" 2>nul
-    if not exist "{current_exe}" goto moved
-)
-:moved
-move /y "{temp_path}" "{current_exe}" >nul
-del "%~f0"
-'''
-            with open(update_script, 'w', encoding='gbk') as f:
-                f.write(script_content)
-
-            msg = "Update completed. The app will close now.\nPlease restart it manually."
-            if get_system_language() == 'zh':
-                msg = "更新已下载完成。\n\n程序将自动关闭。\n请等待几秒钟，然后手动重新打开程序以应用更新。"
-
-            messagebox.showinfo(get_text("app_title"), msg)
-            subprocess.Popen(update_script, shell=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            # Launch the verified Inno Setup installer (xiexievpn.exe) directly without batch scripts or shell=True.
+            subprocess.Popen(
+                [temp_path, "/SP-", "/SILENT", "/CLOSEAPPLICATIONS", "/NORESTART"],
+                close_fds=True
+            )
             sys.exit(0)
 
         def poll_progress():
@@ -476,33 +807,53 @@ del "%~f0"
     except Exception as e:
         is_updating = False
         messagebox.showerror("Error", f"Update failed: {e}")
+        if is_force:
+            _exit_for_mandatory_update()
 
 def show_update_dialog(update_info):
     global is_updating
-    if is_updating:
+    if is_msix_package() or is_updating or not isinstance(update_info, dict):
         return
     update_type = update_info.get("updateType", "optional")
-    version = update_info.get("version")
+    is_force = (update_type == "force")
+    version = update_info.get("version", "")
     notes = update_info.get("releaseNotes", "")
-    download_url = update_info.get("downloadUrl") or "https://xiexievpn.com/cn/win/xiexievpn.exe"
-    if update_type == "force":
-        messagebox.showinfo(get_message("update_required"), f"{get_message('force_update_msg')}\n\n{version}\n\n{notes}")
-        download_and_replace(download_url)
-    else:
-        if messagebox.askyesno(get_message("update_available"), f"{get_message('optional_update_msg')}\n\n{version}\n\n{notes}"):
-            download_and_replace(download_url)
+    download_url = (update_info.get("downloadUrl") or "").strip()
+    # Migration note: version.json MUST include a 64-char hex "sha256" checksum matching
+    # the release artifact (generated in SHA256SUMS.txt). Legacy manifests without "sha256"
+    # fail closed so unsigned/unverified binaries are never executed automatically.
+    expected_sha256 = (update_info.get("sha256") or "").strip()
 
-def get_persistent_path(filename):
-    if platform.system() == "Windows":
-        appdata = os.getenv('APPDATA')
-        folder = os.path.join(appdata, "XieXieVPN")
-    else:
-        home = os.path.expanduser("~")
-        folder = os.path.join(home, ".XieXieVPN")
-    os.makedirs(folder, exist_ok=True)
-    return os.path.join(folder, filename)
+    if not is_allowed_update_url(download_url):
+        messagebox.showerror(get_text("app_title"), get_message("update_blocked_url"))
+        if is_force:
+            _exit_for_mandatory_update()
+        return
+
+    if not is_valid_sha256_hex(expected_sha256):
+        messagebox.showerror(get_text("app_title"), get_message("update_missing_sha256"))
+        if is_force:
+            _exit_for_mandatory_update()
+        return
+
+    host = (urllib.parse.urlsplit(download_url).hostname or "").lower()
+    title = get_message("update_required") if is_force else get_message("update_available")
+    prompt_header = get_message("force_update_msg") if is_force else get_message("optional_update_msg")
+    body = (
+        f"{prompt_header}\n\n"
+        f"{get_message('version_label')}: {version}\n"
+        f"Source: {host}\n"
+        f"SHA-256: {expected_sha256[:16].lower()}...\n\n"
+        f"{notes}"
+    )
+    if messagebox.askyesno(title, body):
+        download_and_replace(download_url, expected_sha256, is_force=is_force)
+    elif is_force:
+        # Preserve mandatory force-update gate on direct builds: declining exits outdated client.
+        _exit_for_mandatory_update()
 
 AUTOSTART_FILE = get_persistent_path("autostart_state.txt")
+TUN_MODE_FILE = get_persistent_path("tun_mode_state.txt")
 
 def save_autostart_state(state: bool):
     with open(AUTOSTART_FILE, "w", encoding="utf-8") as f:
@@ -514,11 +865,15 @@ def load_autostart_state() -> bool:
             return f.read().strip() == "1"
     return False
 
-def get_exe_dir():
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(sys.executable)
-    else:
-        return os.path.dirname(os.path.abspath(__file__))
+def save_tun_mode_state(state: bool):
+    with open(TUN_MODE_FILE, "w", encoding="utf-8") as f:
+        f.write("1" if state else "0")
+
+def load_tun_mode_state() -> bool:
+    if os.path.exists(TUN_MODE_FILE):
+        with open(TUN_MODE_FILE, "r", encoding="utf-8") as f:
+            return f.read().strip() == "1"
+    return False
 
 exe_dir = get_exe_dir()
 
@@ -578,13 +933,50 @@ def post_api_with_failover(path, payload, timeouts=(7, 10), stop_statuses=(), tr
         return last_resp
     raise last_err if last_err else RuntimeError("Network error")
 
-def generate_singbox_config(proxy_outbound):
+def generate_singbox_config(proxy_outbound, use_tun=None, config_path=None):
+    global last_proxy_outbound
+    last_proxy_outbound = proxy_outbound
+    effective_tun = active_use_tun if use_tun is None else bool(use_tun)
+    if is_msix_package():
+        effective_tun = False
+
     control_plane_domains = [
         "payapi.xiexievpn.com",
         "vvv.xiexievpn.com",
         "sub.xiexievpn.com",
         "xiexievpn.com"
     ]
+    inbounds = []
+    if effective_tun:
+        inbounds.append({
+            "type": "tun",
+            "tag": "tun-in",
+            "interface_name": "xiexievpn",
+            "address": ["198.18.0.1/30"],
+            "auto_route": True,
+            "strict_route": active_strict_route,
+            "stack": active_tun_stack,
+            "sniff": True,
+            "sniff_override_destination": True
+        })
+    inbounds.extend([
+        {
+            "type": "mixed",
+            "tag": "mixed-in",
+            "listen": "127.0.0.1",
+            "listen_port": 10808,
+            "sniff": True,
+            "sniff_override_destination": True
+        },
+        {
+            "type": "mixed",
+            "tag": "mixed-in2",
+            "listen": "127.0.0.1",
+            "listen_port": 1080,
+            "sniff": True,
+            "sniff_override_destination": True
+        }
+    ])
     config_data = {
         "log": {"level": "error"},
         "dns": {
@@ -600,21 +992,7 @@ def generate_singbox_config(proxy_outbound):
             "final": "dns-remote",
             "strategy": "ipv4_only"
         },
-        "inbounds": [
-            {
-                "type": "tun",
-                "tag": "tun-in",
-                "interface_name": "xiexievpn",
-                "address": ["198.18.0.1/30"],
-                "auto_route": True,
-                "strict_route": active_strict_route,
-                "stack": active_tun_stack,
-                "sniff": True,
-                "sniff_override_destination": True
-            },
-            {"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 10808},
-            {"type": "mixed", "tag": "mixed-in2", "listen": "127.0.0.1", "listen_port": 1080}
-        ],
+        "inbounds": inbounds,
         "outbounds": [
             proxy_outbound,
             {"type": "direct", "tag": "direct"},
@@ -638,7 +1016,8 @@ def generate_singbox_config(proxy_outbound):
             "final": "proxy"
         }
     }
-    with open(resource_path("config.json"), "w", encoding="utf-8") as f:
+    target_path = config_path or get_config_path()
+    with open(target_path, "w", encoding="utf-8") as f:
         json.dump(config_data, f, indent=4)
     return True
 
@@ -662,7 +1041,7 @@ def test_hy2_url_test(node):
         proc = subprocess.Popen(
             [resource_path("sing-box.exe"), "run", "-c", config_path],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW
+            creationflags=_get_create_no_window_flag()
         )
         ready = False
         deadline = time.time() + 3.0
@@ -1052,7 +1431,9 @@ REGIONS = [
     ("si", "ap-southeast-1"), ("ge", "eu-central-1")
 ]
 
-class RegionSelector(tk.Toplevel):
+_TkToplevelBase = tk.Toplevel if tk is not None else object
+
+class RegionSelector(_TkToplevelBase):
     def __init__(self, parent, current_zone, uuid):
         super().__init__(parent)
         self.parent = parent
@@ -1420,21 +1801,123 @@ def update_region_display():
     except:
         pass
 
-def toggle_autostart():
+def update_mode_display():
+    global mode_label
     try:
-        save_autostart_state(chk_autostart.get())
-        exe_path = sys.executable
-        tr_value = f"\"{exe_path}\" 1"
-        cmd = ["schtasks", "/Create", "/SC", "ONLOGON", "/TN", "simplevpn", "/TR", tr_value, "/RL", "HIGHEST", "/F"]
-        subprocess.run(cmd, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
-        
-        action = '/ENABLE' if chk_autostart.get() else '/DISABLE'
-        subprocess.run(['schtasks', '/Change', '/TN', 'simplevpn', action], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
-    except Exception as e:
-        messagebox.showerror("Error", f"{get_message('failed_autostart')}: {e}")
+        if mode_label is None:
+            return
+        if is_msix_package():
+            text = f"{get_text('mode_label')}: {get_text('mode_store_edition')}"
+            color = "#1565c0"
+        elif active_use_tun:
+            text = f"{get_text('mode_label')}: {get_text('mode_tun_admin')}"
+            color = "#2e7d32"
+        else:
+            text = f"{get_text('mode_label')}: {get_text('mode_system_proxy')}"
+            color = "#1565c0"
+        mode_label.config(text=text, fg=color)
+    except Exception:
+        pass
 
-def on_chk_change(*args):
-    toggle_autostart()
+def toggle_autostart():
+    if is_msix_package():
+        return
+    try:
+        enabled = bool(chk_autostart.get())
+        save_autostart_state(enabled)
+        if winreg is None:
+            return
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            WIN_AUTOSTART_REG_PATH,
+            0,
+            winreg.KEY_READ | winreg.KEY_SET_VALUE
+        ) as key:
+            if enabled:
+                if getattr(sys, "frozen", False):
+                    cmd_value = f'"{os.path.abspath(sys.executable)}" 1'
+                else:
+                    cmd_value = f'"{os.path.abspath(sys.executable)}" "{os.path.abspath(__file__)}" 1'
+                winreg.SetValueEx(key, WIN_AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, cmd_value)
+            else:
+                try:
+                    winreg.DeleteValue(key, WIN_AUTOSTART_VALUE_NAME)
+                except FileNotFoundError:
+                    pass
+    except Exception as e:
+        if messagebox is not None:
+            messagebox.showerror("Error", f"{get_message('failed_autostart')}: {e}")
+
+def _reacquire_single_instance_mutex():
+    global mutex
+    if win32event is None:
+        return
+    try:
+        mutex = win32event.CreateMutex(None, False, SINGLE_INSTANCE_MUTEX_NAME)
+    except Exception:
+        mutex = None
+
+def request_tun_elevation():
+    """Explicitly elevate to Administrator ONLY when the user opts into TUN mode on direct builds."""
+    if is_msix_package() or sys.platform != "win32":
+        return False
+    released_mutex = False
+    try:
+        cleanup_proxy_silent(final=False)
+        if getattr(sys, "frozen", False):
+            params = "--tun-mode"
+        else:
+            params = f'"{os.path.abspath(__file__)}" --tun-mode'
+        _release_single_instance_mutex()
+        released_mutex = True
+        rc = ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", sys.executable, params, None, 1
+        )
+        if int(rc) > 32:
+            return True
+    except Exception:
+        pass
+    if released_mutex:
+        _reacquire_single_instance_mutex()
+    return False
+
+def on_tun_mode_toggle():
+    global active_use_tun, proxy_state
+    if is_msix_package() or chk_tun_mode is None:
+        return
+    want_tun = bool(chk_tun_mode.get())
+    if want_tun and not is_admin():
+        confirmed = messagebox.askyesno(
+            get_message("tun_elevation_title"),
+            get_message("tun_elevation_msg")
+        )
+        if not confirmed:
+            chk_tun_mode.set(False)
+            return
+        save_tun_mode_state(True)
+        if request_tun_elevation():
+            sys.exit(0)
+        save_tun_mode_state(False)
+        chk_tun_mode.set(False)
+        messagebox.showinfo(get_text("app_title"), get_message("tun_elevation_failed"))
+        return
+
+    active_use_tun = bool(want_tun and is_admin())
+    save_tun_mode_state(active_use_tun)
+    update_mode_display()
+    if last_proxy_outbound is not None:
+        generate_singbox_config(last_proxy_outbound, use_tun=active_use_tun)
+    if proxy_state == 1:
+        try:
+            start_singbox_core()
+        except Exception as e:
+            proxy_state = 0
+            try:
+                btn_close_proxy.config(state="disabled")
+                btn_general_proxy.config(state="normal")
+            except Exception:
+                pass
+            messagebox.showerror("Error", f"{get_message('failed_proxy')}: {e}")
 
 def _get_create_no_window_flag():
     return getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -1491,7 +1974,33 @@ def _is_our_win_proxy_server(server):
     return False
 
 
-def _clear_legacy_win_proxy():
+def _notify_win_proxy_change():
+    if sys.platform != "win32":
+        return
+    try:
+        wininet = ctypes.windll.wininet
+        # INTERNET_OPTION_SETTINGS_CHANGED (39), INTERNET_OPTION_REFRESH (37)
+        wininet.InternetSetOptionW(0, 39, 0, 0)
+        wininet.InternetSetOptionW(0, 37, 0, 0)
+    except Exception:
+        pass
+
+
+def enable_win_system_proxy(proxy_addr=WIN_SYSTEM_PROXY_ADDR):
+    """Enable per-user Windows system proxy via HKCU winreg (no admin privileges needed)."""
+    if winreg is None:
+        return False
+    key_path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
+        winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, proxy_addr)
+        winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, WIN_PROXY_OVERRIDE)
+    _notify_win_proxy_change()
+    return True
+
+
+def disable_win_system_proxy():
+    """Disable per-user Windows system proxy if currently pointing to Xiexie VPN."""
     if winreg is None:
         return
     try:
@@ -1507,8 +2016,12 @@ def _clear_legacy_win_proxy():
                 server = ""
             if enabled == 1 and _is_our_win_proxy_server(server):
                 winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
+                _notify_win_proxy_change()
     except Exception:
         pass
+
+
+_clear_legacy_win_proxy = disable_win_system_proxy
 
 
 def _has_win_proxy_residue():
@@ -1530,6 +2043,8 @@ def _has_win_proxy_residue():
 
 
 def _has_win_singbox_process():
+    if sys.platform != "win32":
+        return False
     try:
         res = subprocess.run(
             ["tasklist", "/FI", "IMAGENAME eq sing-box.exe", "/NH"],
@@ -1546,6 +2061,8 @@ def _has_win_singbox_process():
 
 
 def _has_win_tun_adapter():
+    if sys.platform != "win32":
+        return False
     try:
         res = subprocess.run(
             ["netsh", "interface", "show", "interface"],
@@ -1604,7 +2121,7 @@ def stop_singbox_core(kill_stray=True):
             except Exception:
                 pass
 
-        _clear_legacy_win_proxy()
+        disable_win_system_proxy()
 
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -1674,6 +2191,26 @@ def _patch_tun_inbound_config(config_path, stack=None, strict_route=None):
         return False
 
 
+def _ensure_config_matches_mode(config_path, use_tun):
+    """Ensure a persisted config.json matches current non-admin System Proxy vs TUN mode."""
+    try:
+        with open(config_path, "r", encoding="utf-8") as rf:
+            cfg = json.load(rf)
+    except Exception:
+        return
+    inbounds = cfg.get("inbounds", [])
+    if not isinstance(inbounds, list):
+        return
+    has_tun = any(isinstance(i, dict) and i.get("type") == "tun" for i in inbounds)
+    if not use_tun and has_tun:
+        cfg["inbounds"] = [i for i in inbounds if not (isinstance(i, dict) and i.get("type") == "tun")]
+        try:
+            with open(config_path, "w", encoding="utf-8") as wf:
+                json.dump(cfg, wf, indent=4)
+        except Exception:
+            pass
+
+
 def _launch_singbox_once(singbox_exe, config_path, timeout=15.0):
     global singbox_process
     with _singbox_lock:
@@ -1686,7 +2223,7 @@ def _launch_singbox_once(singbox_exe, config_path, timeout=15.0):
                 log_file = None
             proc = subprocess.Popen(
                 [singbox_exe, "run", "-c", config_path],
-                cwd=os.path.dirname(config_path) or None,
+                cwd=os.path.dirname(singbox_exe) or None,
                 stdout=subprocess.DEVNULL,
                 stderr=log_file if log_file is not None else subprocess.DEVNULL,
                 creationflags=_get_create_no_window_flag()
@@ -1735,16 +2272,20 @@ def _launch_singbox_once(singbox_exe, config_path, timeout=15.0):
 
 
 def start_singbox_core(timeout=15.0):
-    # 首次安装 wintun 驱动 + 建 TUN 网卡 + 下发路由可能耗时数秒；早退靠 poll() 立即发现，超时仅兜底真正卡死
-    # 部分 Windows（防火墙服务 MpsSvc 关闭/被第三方安全软件接管/精简系统）下 system/mixed 栈会因 COM 添加规则失败，自动降级为 gvisor
+    # System Proxy mode (default, non-admin, MSIX Store compliant) runs sing-box mixed proxy
+    # on 127.0.0.1:1080 and sets HKCU Internet Settings via winreg.
+    # Optional TUN mode (direct build + explicit admin elevation) keeps gvisor/strict_route fallback.
     global active_tun_stack, active_strict_route
 
     singbox_exe = resource_path("sing-box.exe")
-    config_path = resource_path("config.json")
+    config_path = get_config_path()
     if not os.path.exists(singbox_exe) or not os.path.exists(config_path):
         raise RuntimeError("sing-box.exe or config.json not found")
 
-    if active_tun_stack != "mixed" or not active_strict_route:
+    use_tun = bool(active_use_tun and not is_msix_package() and is_admin())
+    _ensure_config_matches_mode(config_path, use_tun)
+
+    if use_tun and (active_tun_stack != "mixed" or not active_strict_route):
         _patch_tun_inbound_config(
             config_path,
             stack=active_tun_stack,
@@ -1752,12 +2293,24 @@ def start_singbox_core(timeout=15.0):
         )
 
     last_err = ""
-    for _ in range(3):
+    attempts = 3 if use_tun else 2
+    for _ in range(attempts):
         stop_singbox_core(kill_stray=True)
         ok, err_detail = _launch_singbox_once(singbox_exe, config_path, timeout=timeout)
         if ok:
+            if use_tun:
+                disable_win_system_proxy()
+            else:
+                try:
+                    enable_win_system_proxy(WIN_SYSTEM_PROXY_ADDR)
+                except Exception as proxy_err:
+                    stop_singbox_core(kill_stray=False)
+                    raise RuntimeError(f"Failed to set Windows system proxy: {proxy_err}") from proxy_err
             return True
         last_err = err_detail
+
+        if not use_tun:
+            break
 
         fallback_applied = False
         if _is_tun_system_stack_error(err_detail):
@@ -1777,24 +2330,25 @@ def start_singbox_core(timeout=15.0):
 
 
 def run_login_network_repair():
-    script_path = resource_path("repair_on_login.bat")
-    if not os.path.exists(script_path):
-        stop_singbox_core(kill_stray=True)
-        return True, ""
+    """Native Python network residue cleanup (no batch/VBS/JScript/PowerShell scripts)."""
     try:
-        result = subprocess.run(
-            ["cmd", "/c", script_path],
-            capture_output=True,
-            creationflags=_get_create_no_window_flag(),
-            timeout=90,
-            text=True,
-            encoding="utf-8",
-            errors="ignore"
-        )
-        if result.returncode == 0:
-            return True, ""
-        detail = (result.stderr or result.stdout or "").strip()
-        return False, detail or f"exit code {result.returncode}"
+        stop_singbox_core(kill_stray=True)
+        disable_win_system_proxy()
+        if sys.platform == "win32":
+            subprocess.run(
+                ["ipconfig", "/flushdns"],
+                capture_output=True,
+                timeout=15,
+                creationflags=_get_create_no_window_flag()
+            )
+            if is_admin() and _has_win_tun_adapter():
+                subprocess.run(
+                    ["netsh", "winhttp", "reset", "proxy"],
+                    capture_output=True,
+                    timeout=15,
+                    creationflags=_get_create_no_window_flag()
+                )
+        return True, ""
     except Exception as e:
         return False, str(e)
 
@@ -1820,6 +2374,8 @@ def cleanup_proxy_silent(final=False):
                 stop_singbox_core(kill_stray=False)
             except Exception:
                 pass
+        else:
+            disable_win_system_proxy()
         proxy_state = 0
 
 
@@ -1831,7 +2387,7 @@ def register_exit_handlers():
 
 def set_general_proxy(show_success_msg=True):
     global proxy_state, config_ready, current_protocol
-    if not config_ready and not os.path.exists(resource_path("config.json")):
+    if not config_ready and not os.path.exists(get_config_path()):
         messagebox.showinfo(get_text("app_title"), get_message("config_preparing"))
         return
     try:
@@ -1842,7 +2398,6 @@ def set_general_proxy(show_success_msg=True):
         btn_general_proxy.config(state="disabled")
         btn_close_proxy.config(state="normal")
         proxy_state = 1
-        toggle_autostart()
     except Exception as e:
         proxy_state = 0
         try:
@@ -1860,7 +2415,6 @@ def close_proxy():
         btn_close_proxy.config(state="disabled")
         btn_general_proxy.config(state="normal")
         proxy_state = 0
-        toggle_autostart()
     except Exception as e:
         messagebox.showerror("Error", f"{get_message('failed_close')}: {e}")
 
@@ -1903,18 +2457,22 @@ def connection_watchdog_thread(uuid):
 
 
 def show_main_window(uuid):
-    global window, btn_general_proxy, btn_close_proxy, chk_autostart, current_uuid, region_label, protocol_label, login_repair_done
+    global window, btn_general_proxy, btn_close_proxy, chk_autostart, chk_tun_mode
+    global current_uuid, region_label, protocol_label, mode_label, login_repair_done
     current_uuid = uuid
     window = tk.Tk()
     window.title(get_text("app_title"))
-    window.geometry("300x360")
-    window.iconbitmap(resource_path("favicon.ico"))
+    window.geometry("300x410")
+    try:
+        window.iconbitmap(resource_path("favicon.ico"))
+    except Exception:
+        pass
     window.protocol("WM_DELETE_WINDOW", on_closing)
 
     btn_general_proxy = tk.Button(window, text=get_text("open_vpn"), command=lambda: set_general_proxy(show_success_msg=True))
     btn_close_proxy = tk.Button(window, text=get_text("close_vpn"), command=close_proxy)
 
-    if not config_ready and not os.path.exists(resource_path("config.json")):
+    if not config_ready and not os.path.exists(get_config_path()):
         btn_general_proxy.config(state="disabled")
     
     btn_close_proxy.config(state="disabled")
@@ -1922,29 +2480,39 @@ def show_main_window(uuid):
     btn_general_proxy.pack(pady=10)
     btn_close_proxy.pack(pady=10)
 
-    chk_autostart = tk.BooleanVar()
-    chk_autostart.set(load_autostart_state())
-    chk_autostart.trace_add("write", on_chk_change)
-    tk.Checkbutton(window, text=get_text("autostart"), variable=chk_autostart, command=toggle_autostart).pack(pady=5)
+    if not is_msix_package():
+        chk_autostart = tk.BooleanVar()
+        chk_autostart.set(load_autostart_state())
+        tk.Checkbutton(window, text=get_text("autostart"), variable=chk_autostart, command=toggle_autostart).pack(pady=4)
 
-    tk.Button(window, text=get_text("switch_region"), command=lambda: open_region_selector(uuid)).pack(pady=5)
+        chk_tun_mode = tk.BooleanVar()
+        chk_tun_mode.set(active_use_tun)
+        tk.Checkbutton(window, text=get_text("tun_mode"), variable=chk_tun_mode, command=on_tun_mode_toggle).pack(pady=4)
+
+    tk.Button(window, text=get_text("switch_region"), command=lambda: open_region_selector(uuid)).pack(pady=6)
     region_label = tk.Label(window, text="", font=("Arial", 9), fg="gray")
     region_label.pack(pady=2)
     
     protocol_label = tk.Label(window, text=f"{get_text('protocol_label')}: {get_text('protocol_auto')}", font=("Arial", 9, "bold"), fg="gray")
     protocol_label.pack(pady=2)
 
+    mode_label = tk.Label(window, text="", font=("Arial", 8), fg="#1565c0")
+    mode_label.pack(pady=2)
+    update_mode_display()
+
     fetch_subscription(uuid)
     window.after(1000, update_region_display)
 
-    def check_update_async():
-        def update_check():
-            update_info = check_for_updates()
-            if update_info:
-                window.after(0, lambda: show_update_dialog(update_info))
-        threading.Thread(target=update_check, daemon=True).start()
-        
-    window.after(3000, check_update_async)
+    # Skip self-updater completely inside Microsoft Store MSIX packages (Store handles updates).
+    if not is_msix_package():
+        def check_update_async():
+            def update_check():
+                update_info = check_for_updates()
+                if update_info:
+                    window.after(0, lambda: show_update_dialog(update_info))
+            threading.Thread(target=update_check, daemon=True).start()
+            
+        window.after(3000, check_update_async)
 
     monitor_thread = threading.Thread(target=connection_watchdog_thread, args=(uuid,), daemon=True)
     monitor_thread.start()
@@ -1957,7 +2525,7 @@ def show_main_window(uuid):
                     set_general_proxy(show_success_msg=False)
                 else:
                     pending_autostart = True
-        except:
+        except Exception:
             pass
 
     window.deiconify()
@@ -1990,14 +2558,17 @@ def check_login():
 
 def main():
     global login_window, entry_uuid, chk_remember
-    ensure_admin_and_single_instance()
+    ensure_single_instance()
     register_exit_handlers()
     ensure_clean_network_before_login()
 
     login_window = tk.Tk()
     login_window.title(get_text("login_title"))
     login_window.geometry("300x200")
-    login_window.iconbitmap(resource_path("favicon.ico"))
+    try:
+        login_window.iconbitmap(resource_path("favicon.ico"))
+    except Exception:
+        pass
 
     tk.Label(login_window, text=get_text("login_prompt")).pack(pady=10)
     entry_uuid = tk.Entry(login_window)
