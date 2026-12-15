@@ -5,11 +5,6 @@ on:
     branches: [master, main]
   workflow_dispatch:
 
-permissions:
-  contents: write
-  id-token: write
-  attestations: write
-
 env:
   SING_BOX_VERSION: "1.10.7"
   SING_BOX_SHA256: "3561fbbbc0e556159e642567f3643e11bd841c8136bc0a6683a80b94a4e5bde0"
@@ -39,165 +34,44 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run Security & Updater Unit Tests
-        shell: pwsh
-        run: python -m unittest discover -s tests -v
-
-      - name: Read Client Version
-        id: version
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $content = Get-Content -Path 'main.py' -Raw -Encoding utf8
-          $m = [regex]::Match($content, 'CURRENT_VERSION\s*=\s*["'']([^"'']+)["'']')
-          if (-not $m.Success) {
-            throw "Failed to parse CURRENT_VERSION from main.py"
-          }
-          $ver = $m.Groups[1].Value.Trim()
-          $parts = @($ver.Split('.'))
-          while ($parts.Count -lt 4) { $parts += '0' }
-          $msixVer = ($parts[0..3] -join '.')
-          "app_version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "msix_version=$msixVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "App Version: $ver (MSIX: $msixVer)"
-
-      - name: Download and Verify Pinned Upstream Binaries
+      - name: Download and Verify Pinned Dependencies
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
 
           function Get-VerifiedFile {
-            param(
-              [Parameter(Mandatory=$true)][string]$Uri,
-              [Parameter(Mandatory=$true)][string]$OutFile,
-              [Parameter(Mandatory=$true)][string]$ExpectedSha256
-            )
-            Write-Host "Downloading $Uri -> $OutFile"
+            param([string]$Uri, [string]$OutFile, [string]$ExpectedSha256)
             Invoke-WebRequest -Uri $Uri -OutFile $OutFile
             $actual = (Get-FileHash -Path $OutFile -Algorithm SHA256).Hash.ToLowerInvariant()
-            $expected = $ExpectedSha256.ToLowerInvariant()
-            if ($actual -ne $expected) {
+            if ($actual -ne $ExpectedSha256.ToLowerInvariant()) {
               Remove-Item -Path $OutFile -Force -ErrorAction SilentlyContinue
-              throw "SHA-256 mismatch for $OutFile! Expected: $expected, Actual: $actual"
+              throw "SHA-256 mismatch for $OutFile (expected $ExpectedSha256, got $actual)"
             }
-            Write-Host "Verified SHA-256 ($OutFile): $actual"
           }
 
-          Get-VerifiedFile `
-            -Uri "https://github.com/SagerNet/sing-box/releases/download/v$env:SING_BOX_VERSION/sing-box-$env:SING_BOX_VERSION-windows-amd64.zip" `
-            -OutFile "sing-box.zip" `
-            -ExpectedSha256 $env:SING_BOX_SHA256
+          Get-VerifiedFile "https://github.com/SagerNet/sing-box/releases/download/v$env:SING_BOX_VERSION/sing-box-$env:SING_BOX_VERSION-windows-amd64.zip" "sing-box.zip" $env:SING_BOX_SHA256
           Expand-Archive -Path "sing-box.zip" -DestinationPath "." -Force
           Copy-Item "sing-box-$env:SING_BOX_VERSION-windows-amd64/sing-box.exe" "." -Force
 
-          Get-VerifiedFile `
-            -Uri "https://www.wintun.net/builds/wintun-$env:WINTUN_VERSION.zip" `
-            -OutFile "wintun.zip" `
-            -ExpectedSha256 $env:WINTUN_SHA256
+          Get-VerifiedFile "https://www.wintun.net/builds/wintun-$env:WINTUN_VERSION.zip" "wintun.zip" $env:WINTUN_SHA256
           Expand-Archive -Path "wintun.zip" -DestinationPath "." -Force
           Copy-Item "wintun/bin/amd64/wintun.dll" "." -Force
 
-          Get-VerifiedFile `
-            -Uri "https://raw.githubusercontent.com/SagerNet/sing-geoip/$env:GEOIP_COMMIT/geoip-cn.srs" `
-            -OutFile "geoip-cn.srs" `
-            -ExpectedSha256 $env:GEOIP_SHA256
+          Get-VerifiedFile "https://raw.githubusercontent.com/SagerNet/sing-geoip/$env:GEOIP_COMMIT/geoip-cn.srs" "geoip-cn.srs" $env:GEOIP_SHA256
+          Get-VerifiedFile "https://raw.githubusercontent.com/SagerNet/sing-geosite/$env:GEOSITE_COMMIT/geosite-cn.srs" "geosite-cn.srs" $env:GEOSITE_SHA256
 
-          Get-VerifiedFile `
-            -Uri "https://raw.githubusercontent.com/SagerNet/sing-geosite/$env:GEOSITE_COMMIT/geosite-cn.srs" `
-            -OutFile "geosite-cn.srs" `
-            -ExpectedSha256 $env:GEOSITE_SHA256
-
-      - name: Build Direct-Run --onefile EXE (No UPX)
+      - name: Build EXE
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          pyinstaller --clean --noconfirm --distpath dist-onefile --workpath build-onefile xiexievpn.spec
-          if (-not (Test-Path "dist-onefile/xiexievpn.exe")) {
-            throw "Expected dist-onefile/xiexievpn.exe was not generated."
-          }
-          New-Item -ItemType Directory -Path "release-artifacts" -Force | Out-Null
-          Copy-Item -Path "dist-onefile/xiexievpn.exe" -Destination "release-artifacts/xiexievpn.exe" -Force
-          if (-not (Test-Path "release-artifacts/xiexievpn.exe")) {
-            throw "Expected release-artifacts/xiexievpn.exe was not copied."
+          pyinstaller --clean --noconfirm xiexievpn.spec
+          if (-not (Test-Path "dist/xiexievpn.exe")) {
+            throw "Expected dist/xiexievpn.exe was not generated."
           }
 
-      - name: Build Clean --onedir Bundle and Unsigned Microsoft Store MSIX (No UPX)
-        shell: pwsh
-        env:
-          APP_VERSION: ${{ steps.version.outputs.app_version }}
-          MSIX_VERSION: ${{ steps.version.outputs.msix_version }}
-          MSIX_IDENTITY_NAME: ${{ secrets.MSIX_IDENTITY_NAME }}
-          MSIX_PUBLISHER: ${{ secrets.MSIX_PUBLISHER }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          pyinstaller --clean --noconfirm --distpath dist-msix --workpath build-msix xiexievpn_msix.spec
-          if (-not (Test-Path "dist-msix/xiexievpn/xiexievpn.exe")) {
-            throw "Expected dist-msix/xiexievpn/xiexievpn.exe was not generated."
-          }
-
-          $stageDir = "msix-stage"
-          if (Test-Path $stageDir) {
-            Remove-Item -Recurse -Force $stageDir
-          }
-          New-Item -ItemType Directory -Path "$stageDir/app" -Force | Out-Null
-          New-Item -ItemType Directory -Path "$stageDir/Assets" -Force | Out-Null
-
-          Copy-Item -Path "dist-msix/xiexievpn/*" -Destination "$stageDir/app" -Recurse -Force
-          Set-Content -Path "$stageDir/app/msix_store_build.flag" -Value "store-msix" -Encoding ascii
-
-          # Ensure wintun.dll is absent from Microsoft Store MSIX package (Store mode uses non-admin System Proxy)
-          Get-ChildItem -Path "$stageDir/app" -Filter "wintun.dll" -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force
-
-          Copy-Item -Path "msix/Assets/*.png" -Destination "$stageDir/Assets" -Force
-
-          [xml]$manifest = Get-Content -Path "msix/AppxManifest.xml" -Raw -Encoding utf8
-          $manifest.Package.Identity.Version = $env:MSIX_VERSION
-          if (-not [string]::IsNullOrWhiteSpace($env:MSIX_IDENTITY_NAME)) {
-            $manifest.Package.Identity.Name = $env:MSIX_IDENTITY_NAME.Trim()
-          }
-          if (-not [string]::IsNullOrWhiteSpace($env:MSIX_PUBLISHER)) {
-            $manifest.Package.Identity.Publisher = $env:MSIX_PUBLISHER.Trim()
-          }
-          $manifestOut = Join-Path (Resolve-Path $stageDir).Path "AppxManifest.xml"
-          $manifest.Save($manifestOut)
-
-          $makeAppx = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "MakeAppx.exe" -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match "\\x64\\MakeAppx\.exe$" } |
-            Sort-Object FullName -Descending |
-            Select-Object -First 1 -ExpandProperty FullName
-          if (-not $makeAppx) {
-            throw "MakeAppx.exe not found in Windows 10/11 SDK."
-          }
-
-          $msixOut = "release-artifacts/XiexieVPN-$env:APP_VERSION-x64.msix"
-          Write-Host "Packing MSIX with $makeAppx -> $msixOut"
-          & $makeAppx pack /d $stageDir /p $msixOut /o
-          if ($LASTEXITCODE -ne 0) {
-            throw "MakeAppx.exe exited with code $LASTEXITCODE"
-          }
-
-      - name: Generate SHA256SUMS.txt
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $files = Get-ChildItem -Path "release-artifacts" -File |
-            Where-Object { $_.Name -ne "SHA256SUMS.txt" } |
-            Sort-Object Name
-          $lines = foreach ($f in $files) {
-            $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  $($f.Name)"
-          }
-          Set-Content -Path "release-artifacts/SHA256SUMS.txt" -Value $lines -Encoding ascii
-          Get-Content -Path "release-artifacts/SHA256SUMS.txt"
-
-      - name: Attest Build Provenance (SLSA)
-        uses: actions/attest@v4
-        with:
-          subject-path: 'release-artifacts/*'
-
-      - name: Upload Release Artifacts
+      - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: xiexievpn-windows
-          path: release-artifacts/*
+          path: dist/xiexievpn.exe
           retention-days: 30

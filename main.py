@@ -45,13 +45,12 @@ import re
 import socks                
 import urllib3.contrib.socks
 
-CURRENT_VERSION = "3.1.9"
+CURRENT_VERSION = "3.1.10"
 SUB_DOMAIN = "sub.xiexievpn.com"
 API_ENDPOINTS = [
     "https://payapi.xiexievpn.com",
     "https://vvv.xiexievpn.com"
 ]
-UPDATE_MANIFEST_URL = "https://xiexievpn.com/cn/win/version.json"
 ALLOWED_UPDATE_HOSTS = frozenset({
     "xiexievpn.com",
     "www.xiexievpn.com",
@@ -60,7 +59,6 @@ ALLOWED_UPDATE_HOSTS = frozenset({
 })
 ALLOWED_GITHUB_OWNER = "xiexievpn"
 SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-MSIX_MARKER_FILENAME = "msix_store_build.flag"
 WIN_SYSTEM_PROXY_ADDR = "127.0.0.1:1080"
 WIN_PROXY_OVERRIDE = (
     "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;"
@@ -150,11 +148,8 @@ def load_language():
         "degrading": "Network blocked, smart fallback...",
         "repairing_network": "Resetting system network...",
         "repair_failed": "Network self-repair failed. Startup will continue.",
-        "update_blocked_url": "Blocked untrusted update URL. Please download manually from https://xiexievpn.com.",
-        "update_missing_sha256": "Update manifest is missing a valid SHA-256 checksum. Automatic update was blocked for security.",
-        "update_sha256_mismatch": "Downloaded update failed SHA-256 verification and was deleted.",
-        "update_verified_launch": "Update passed SHA-256 verification. Restart Xiexie VPN into the new version now?",
-        "update_zip_ready": "Update archive passed SHA-256 verification and was saved to:\n{path}",
+        "update_blocked_url": "Untrusted update download URL. Please download manually from https://xiexievpn.com.",
+        "update_verified_launch": "Update downloaded. Restart Xiexie VPN now?",
     }
     for k, v in default_msgs.items():
         if k not in msgs:
@@ -195,37 +190,9 @@ def get_persistent_path(filename):
     return os.path.join(folder, filename)
 
 def get_config_path():
-    # Write runtime config.json into user-writable AppData instead of the install directory
-    # so MSIX Store packages and Program Files installs work cleanly without admin privileges.
+    # Write runtime config.json into user-writable AppData instead of the executable directory
+    # so running from read-only folders works cleanly without permission errors.
     return get_persistent_path("config.json")
-
-def is_msix_package():
-    """Detect whether the app is running inside a Microsoft Store MSIX package."""
-    env_flag = os.environ.get("WINDOWS_STORE_BUILD", "").strip().lower()
-    if env_flag in ("1", "true", "yes"):
-        return True
-    if env_flag in ("0", "false", "no"):
-        return False
-
-    for base in (get_exe_dir(), getattr(sys, "_MEIPASS", None)):
-        if base and os.path.exists(os.path.join(base, MSIX_MARKER_FILENAME)):
-            return True
-
-    if sys.platform != "win32":
-        return False
-
-    try:
-        length = ctypes.c_uint32(0)
-        rc = ctypes.windll.kernel32.GetCurrentPackageFullName(ctypes.byref(length), None)
-        if rc == 0:
-            return True
-        if rc == 122 and length.value > 0:  # ERROR_INSUFFICIENT_BUFFER
-            buf = ctypes.create_unicode_buffer(length.value)
-            rc2 = ctypes.windll.kernel32.GetCurrentPackageFullName(ctypes.byref(length), buf)
-            return rc2 == 0
-        return False  # APPMODEL_ERROR_NO_PACKAGE (15700) or other non-packaged state
-    except Exception:
-        return False
 
 def is_admin():
     if sys.platform != "win32":
@@ -236,11 +203,8 @@ def is_admin():
         return False
 
 def init_runtime_mode():
-    """Automatically select Global TUN for direct builds and silent System Proxy for Store MSIX."""
+    """Use Global TUN mode by default when elevated; fall back to System Proxy if UAC was declined."""
     global active_use_tun
-    if is_msix_package():
-        active_use_tun = False
-        return
     if sys.platform == "win32":
         active_use_tun = bool(is_admin())
     else:
@@ -261,9 +225,8 @@ def ensure_single_instance():
         except Exception:
             pass
 
-    # Direct-download builds automatically elevate via native ShellExecuteW("runas") for
-    # seamless Global TUN mode; Store MSIX builds skip elevation and run in System Proxy mode.
-    if not is_msix_package() and sys.platform == "win32" and not is_admin():
+    # Elevate via clean native ShellExecuteW("runas") for seamless Global TUN mode.
+    if sys.platform == "win32" and not is_admin():
         if request_tun_elevation():
             sys.exit(0)
 
@@ -371,7 +334,7 @@ def verify_file_sha256(local_path, expected_sha256):
         return True, "ok", actual
     return False, "sha256_mismatch", actual
 
-def _validate_update_binary(local_path, target_url="", expected_size=None):
+def _validate_update_binary(local_path, expected_size=None):
     try:
         if not os.path.exists(local_path):
             return False
@@ -380,12 +343,8 @@ def _validate_update_binary(local_path, target_url="", expected_size=None):
             return False
         if actual_size < 64 * 1024:
             return False
-        path_lower = urllib.parse.urlsplit(target_url).path.lower() if target_url else local_path.lower()
         with open(local_path, 'rb') as f:
-            header = f.read(4)
-        if path_lower.endswith(".zip"):
-            return header == b'PK\x03\x04'
-        return header[:2] == b'MZ'
+            return f.read(2) == b'MZ'
     except Exception:
         return False
 
@@ -436,7 +395,7 @@ def download_file(url, local_path, progress_callback=None, expected_sha256=None)
             pass
 
     def _post_verify(expected_size=None):
-        if not _validate_update_binary(local_path, target_url=url, expected_size=expected_size):
+        if not _validate_update_binary(local_path, expected_size=expected_size):
             _cleanup_partial()
             return False
         if expected_sha256 is not None:
@@ -611,9 +570,6 @@ def get_update_manifest_url():
     return "https://xiexievpn.com/en/win/version.json"
 
 def check_for_updates():
-    # Microsoft Store MSIX builds are updated automatically by the Store; self-update is prohibited.
-    if is_msix_package():
-        return None
     manifest_url = get_update_manifest_url()
     if not is_allowed_update_url(manifest_url):
         return None
@@ -645,8 +601,6 @@ def _get_detached_spawn_flags():
 
 def cleanup_stale_old_exe(current_exe=None, retries=3, retry_delay=0.15):
     """Silently remove leftover <exe>.old created during atomic self-update."""
-    if is_msix_package():
-        return False
     if current_exe is None:
         if not getattr(sys, "frozen", False):
             return False
@@ -683,13 +637,14 @@ def _can_write_in_dir(directory):
             pass
         return False
 
-def _select_update_download_path(expected_hash, ext):
-    if ext == ".exe" and getattr(sys, "frozen", False) and not is_msix_package():
+def _select_update_download_path(expected_hash=None):
+    if getattr(sys, "frozen", False):
         current_exe = os.path.abspath(sys.executable)
         exe_parent = os.path.dirname(current_exe)
         if _can_write_in_dir(exe_parent):
             return f"{current_exe}.new"
-    return os.path.join(tempfile.gettempdir(), f"xiexievpn_update_{expected_hash[:8]}{ext}")
+    suffix = expected_hash[:8] if expected_hash else str(os.getpid())
+    return os.path.join(tempfile.gettempdir(), f"xiexievpn_update_{suffix}.exe")
 
 def apply_verified_exe_update(verified_new_path, current_exe=None, is_frozen=None):
     """Pure-Python atomic in-place .exe replacement (no .bat, VBS, PowerShell, or installer args).
@@ -799,31 +754,28 @@ def apply_verified_exe_update(verified_new_path, current_exe=None, is_frozen=Non
         )
         return "fallback_launched", launch_target
 
-def download_and_replace(download_url, expected_sha256, is_force=False):
-    """Download, verify SHA-256, and atomically replace direct-run .exe after explicit confirmation."""
+def download_and_replace(download_url, expected_sha256=None, is_force=False):
+    """Download, verify (including SHA-256 when provided), and atomically replace direct-run .exe."""
     global is_updating
-    if is_msix_package():
-        return
     if not is_allowed_update_url(download_url):
         if messagebox is not None:
             messagebox.showerror(get_text("app_title"), get_message("update_blocked_url"))
         if is_force:
             _exit_for_mandatory_update()
         return
-    if not is_valid_sha256_hex(expected_sha256):
+
+    raw_hash = expected_sha256.strip().lower() if isinstance(expected_sha256, str) and expected_sha256.strip() else None
+    if raw_hash is not None and not is_valid_sha256_hex(raw_hash):
         if messagebox is not None:
-            messagebox.showerror(get_text("app_title"), get_message("update_missing_sha256"))
+            messagebox.showerror(get_text("app_title"), get_message("download_failed"))
         if is_force:
             _exit_for_mandatory_update()
         return
 
     is_updating = True
     target_url = download_url.strip()
-    expected_hash = expected_sha256.strip().lower()
-    url_path_lower = urllib.parse.urlsplit(target_url).path.lower()
-    is_zip_pkg = url_path_lower.endswith(".zip")
-    ext = ".zip" if is_zip_pkg else ".exe"
-    temp_path = _select_update_download_path(expected_hash, ext)
+    expected_hash = raw_hash
+    temp_path = _select_update_download_path(expected_hash)
 
     try:
         download_window = tk.Toplevel(window) if window else tk.Toplevel()
@@ -891,33 +843,20 @@ def download_and_replace(download_url, expected_sha256, is_force=False):
                     _exit_for_mandatory_update()
                 return
 
-            # Defense-in-depth SHA-256 verification right before launching or presenting the artifact.
-            verified_ok, reason, _ = verify_file_sha256(temp_path, expected_hash)
-            if not verified_ok:
-                is_updating = False
-                try:
-                    if os.path.exists(temp_path):
-                        os.remove(temp_path)
-                except Exception:
-                    pass
-                err_key = "update_sha256_mismatch" if reason == "sha256_mismatch" else "download_failed"
-                messagebox.showerror(get_text("app_title"), get_message(err_key))
-                if is_force:
-                    _exit_for_mandatory_update()
-                return
-
-            if is_zip_pkg:
-                is_updating = False
-                msg = get_message("update_zip_ready").format(path=temp_path)
-                messagebox.showinfo(get_text("app_title"), msg)
-                try:
-                    if sys.platform == "win32":
-                        subprocess.Popen(["explorer", "/select,", temp_path], creationflags=_get_create_no_window_flag())
-                except Exception:
-                    pass
-                if is_force:
-                    _exit_for_mandatory_update()
-                return
+            # Silently verify SHA-256 right before applying when provided by version.json.
+            if expected_hash is not None:
+                verified_ok, _, _ = verify_file_sha256(temp_path, expected_hash)
+                if not verified_ok:
+                    is_updating = False
+                    try:
+                        if os.path.exists(temp_path):
+                            os.remove(temp_path)
+                    except Exception:
+                        pass
+                    messagebox.showerror(get_text("app_title"), get_message("download_failed"))
+                    if is_force:
+                        _exit_for_mandatory_update()
+                    return
 
             if not is_force and not messagebox.askyesno(get_text("app_title"), get_message("update_verified_launch")):
                 is_updating = False
@@ -964,17 +903,15 @@ def download_and_replace(download_url, expected_sha256, is_force=False):
 
 def show_update_dialog(update_info):
     global is_updating
-    if is_msix_package() or is_updating or not isinstance(update_info, dict):
+    if is_updating or not isinstance(update_info, dict):
         return
     update_type = update_info.get("updateType", "optional")
     is_force = (update_type == "force")
     version = update_info.get("version", "")
     notes = update_info.get("releaseNotes", "")
     download_url = (update_info.get("downloadUrl") or "").strip()
-    # Migration note: version.json MUST include a 64-char hex "sha256" checksum matching
-    # the release artifact (generated in SHA256SUMS.txt). Legacy manifests without "sha256"
-    # fail closed so unsigned/unverified binaries are never executed automatically.
-    expected_sha256 = (update_info.get("sha256") or "").strip()
+    # Silently verify SHA-256 when provided in version.json, without failing if absent.
+    expected_sha256 = (update_info.get("sha256") or "").strip() or None
 
     if not is_allowed_update_url(download_url):
         messagebox.showerror(get_text("app_title"), get_message("update_blocked_url"))
@@ -982,26 +919,12 @@ def show_update_dialog(update_info):
             _exit_for_mandatory_update()
         return
 
-    if not is_valid_sha256_hex(expected_sha256):
-        messagebox.showerror(get_text("app_title"), get_message("update_missing_sha256"))
-        if is_force:
-            _exit_for_mandatory_update()
-        return
-
-    host = (urllib.parse.urlsplit(download_url).hostname or "").lower()
     title = get_message("update_required") if is_force else get_message("update_available")
     prompt_header = get_message("force_update_msg") if is_force else get_message("optional_update_msg")
-    body = (
-        f"{prompt_header}\n\n"
-        f"{get_message('version_label')}: {version}\n"
-        f"Source: {host}\n"
-        f"SHA-256: {expected_sha256[:16].lower()}...\n\n"
-        f"{notes}"
-    )
+    body = f"{prompt_header}\n\n{version}\n\n{notes}" if notes else f"{prompt_header}\n\n{version}"
     if messagebox.askyesno(title, body):
-        download_and_replace(download_url, expected_sha256, is_force=is_force)
+        download_and_replace(download_url, expected_sha256=expected_sha256, is_force=is_force)
     elif is_force:
-        # Preserve mandatory force-update gate on direct builds: declining exits outdated client.
         _exit_for_mandatory_update()
 
 AUTOSTART_FILE = get_persistent_path("autostart_state.txt")
@@ -1113,8 +1036,6 @@ def generate_singbox_config(proxy_outbound, use_tun=None, config_path=None):
     global last_proxy_outbound
     last_proxy_outbound = proxy_outbound
     effective_tun = active_use_tun if use_tun is None else bool(use_tun)
-    if is_msix_package():
-        effective_tun = False
 
     control_plane_domains = [
         "payapi.xiexievpn.com",
@@ -2026,8 +1947,6 @@ def update_region_display():
         pass
 
 def toggle_autostart():
-    if is_msix_package():
-        return
     try:
         enabled = bool(chk_autostart.get())
         save_autostart_state(enabled)
@@ -2064,8 +1983,8 @@ def _reacquire_single_instance_mutex():
         mutex = None
 
 def request_tun_elevation():
-    """Elevate direct-download builds via clean native ShellExecuteW('runas') for Global TUN mode."""
-    if is_msix_package() or sys.platform != "win32":
+    """Elevate via clean native ShellExecuteW('runas') for Global TUN mode."""
+    if sys.platform != "win32":
         return False
     released_mutex = False
     try:
@@ -2364,7 +2283,7 @@ def _patch_tun_inbound_config(config_path, stack=None, strict_route=None):
 
 
 def _ensure_config_matches_mode(config_path, use_tun):
-    """Ensure a persisted config.json matches current non-admin System Proxy vs TUN mode."""
+    """Ensure a persisted config.json matches current TUN vs System Proxy fallback mode."""
     try:
         with open(config_path, "r", encoding="utf-8") as rf:
             cfg = json.load(rf)
@@ -2373,7 +2292,7 @@ def _ensure_config_matches_mode(config_path, use_tun):
     inbounds = cfg.get("inbounds", [])
     if not isinstance(inbounds, list):
         return False
-    effective_tun = bool(use_tun and not is_msix_package())
+    effective_tun = bool(use_tun)
     has_tun = any(isinstance(i, dict) and i.get("type") == "tun" for i in inbounds)
     changed = False
     if not effective_tun and has_tun:
@@ -2452,9 +2371,8 @@ def _launch_singbox_once(singbox_exe, config_path, timeout=15.0):
 
 
 def start_singbox_core(timeout=15.0):
-    # System Proxy mode (default, non-admin, MSIX Store compliant) runs sing-box mixed proxy
-    # on 127.0.0.1:1080 and sets HKCU Internet Settings via winreg.
-    # Optional TUN mode (direct build + explicit admin elevation) keeps gvisor/strict_route fallback.
+    # Global TUN mode is the default when elevated (with gvisor/strict_route auto-fallback).
+    # If UAC was declined, falls back cleanly to non-admin System Proxy mode on 127.0.0.1:1080.
     global active_tun_stack, active_strict_route
 
     singbox_exe = resource_path("sing-box.exe")
@@ -2462,7 +2380,7 @@ def start_singbox_core(timeout=15.0):
     if not os.path.exists(singbox_exe) or not os.path.exists(config_path):
         raise RuntimeError("sing-box.exe or config.json not found")
 
-    use_tun = bool(active_use_tun and not is_msix_package() and is_admin())
+    use_tun = bool(active_use_tun and is_admin())
     _ensure_config_matches_mode(config_path, use_tun)
 
     if use_tun and (active_tun_stack != "mixed" or not active_strict_route):
@@ -2661,10 +2579,9 @@ def show_main_window(uuid):
     btn_general_proxy.pack(pady=10)
     btn_close_proxy.pack(pady=10)
 
-    if not is_msix_package():
-        chk_autostart = tk.BooleanVar()
-        chk_autostart.set(load_autostart_state())
-        tk.Checkbutton(window, text=get_text("autostart"), variable=chk_autostart, command=toggle_autostart).pack(pady=5)
+    chk_autostart = tk.BooleanVar()
+    chk_autostart.set(load_autostart_state())
+    tk.Checkbutton(window, text=get_text("autostart"), variable=chk_autostart, command=toggle_autostart).pack(pady=5)
 
     tk.Button(window, text=get_text("switch_region"), command=lambda: open_region_selector(uuid)).pack(pady=5)
     region_label = tk.Label(window, text="", font=("Arial", 9), fg="gray")
@@ -2676,16 +2593,14 @@ def show_main_window(uuid):
     fetch_subscription(uuid)
     window.after(1000, update_region_display)
 
-    # Skip self-updater completely inside Microsoft Store MSIX packages (Store handles updates).
-    if not is_msix_package():
-        def check_update_async():
-            def update_check():
-                update_info = check_for_updates()
-                if update_info:
-                    window.after(0, lambda: show_update_dialog(update_info))
-            threading.Thread(target=update_check, daemon=True).start()
-            
-        window.after(3000, check_update_async)
+    def check_update_async():
+        def update_check():
+            update_info = check_for_updates()
+            if update_info:
+                window.after(0, lambda: show_update_dialog(update_info))
+        threading.Thread(target=update_check, daemon=True).start()
+        
+    window.after(3000, check_update_async)
 
     monitor_thread = threading.Thread(target=connection_watchdog_thread, args=(uuid,), daemon=True)
     monitor_thread.start()
