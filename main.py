@@ -45,7 +45,7 @@ import re
 import socks                
 import urllib3.contrib.socks
 
-CURRENT_VERSION = "3.1.10"
+CURRENT_VERSION = "3.1.11"
 SUB_DOMAIN = "sub.xiexievpn.com"
 API_ENDPOINTS = [
     "https://payapi.xiexievpn.com",
@@ -1003,11 +1003,12 @@ def _build_tun_inbound(stack=None, strict_route=None):
         "tag": "tun-in",
         "interface_name": "xiexievpn",
         "address": ["198.18.0.1/30"],
+        "mtu": 1360,
         "auto_route": True,
         "strict_route": active_strict_route if strict_route is None else bool(strict_route),
         "stack": active_tun_stack if stack is None else stack,
         "sniff": True,
-        "sniff_override_destination": True
+        "sniff_override_destination": False
     }
 
 def _atomic_write_json(target_path, data):
@@ -1053,7 +1054,7 @@ def generate_singbox_config(proxy_outbound, use_tun=None, config_path=None):
             "listen": "127.0.0.1",
             "listen_port": 10808,
             "sniff": True,
-            "sniff_override_destination": True
+            "sniff_override_destination": False
         },
         {
             "type": "mixed",
@@ -1061,7 +1062,7 @@ def generate_singbox_config(proxy_outbound, use_tun=None, config_path=None):
             "listen": "127.0.0.1",
             "listen_port": 1080,
             "sniff": True,
-            "sniff_override_destination": True
+            "sniff_override_destination": False
         }
     ])
     config_data = {
@@ -1371,6 +1372,15 @@ def parse_and_write_config_async(links_text, callback=None, skip_speed_test=Fals
             return
 
         if not force_restart and best_node["url"] == current_node_url and config_ready:
+            if callback and window:
+                window.after(0, lambda: callback(True))
+            return
+        if force_restart and best_node["url"] == current_node_url and config_ready and proxy_state == 1 and is_singbox_core_healthy():
+            if 'protocol_label' in globals() and protocol_label and window:
+                def _restore_label():
+                    p_text = "VLESS ⚡" if current_protocol == "vless" else "HY2 🚀"
+                    protocol_label.config(text=f"{get_text('protocol_label')}: {p_text}", fg="green")
+                window.after(0, _restore_label)
             if callback and window:
                 window.after(0, lambda: callback(True))
             return
@@ -2264,6 +2274,12 @@ def _patch_tun_inbound_config(config_path, stack=None, strict_route=None):
     changed = False
     for inbound in cfg.get("inbounds", []):
         if isinstance(inbound, dict) and inbound.get("type") == "tun":
+            if inbound.get("mtu") != 1360:
+                inbound["mtu"] = 1360
+                changed = True
+            if inbound.get("sniff_override_destination") is not False:
+                inbound["sniff_override_destination"] = False
+                changed = True
             if stack is not None and inbound.get("stack") != stack:
                 inbound["stack"] = stack
                 changed = True
@@ -2301,6 +2317,14 @@ def _ensure_config_matches_mode(config_path, use_tun):
     elif effective_tun and not has_tun:
         cfg["inbounds"] = [_build_tun_inbound()] + inbounds
         changed = True
+    for inbound in cfg.get("inbounds", []):
+        if isinstance(inbound, dict):
+            if inbound.get("type") == "tun" and inbound.get("mtu") != 1360:
+                inbound["mtu"] = 1360
+                changed = True
+            if "sniff_override_destination" in inbound and inbound.get("sniff_override_destination") is not False:
+                inbound["sniff_override_destination"] = False
+                changed = True
     if changed:
         try:
             _atomic_write_json(config_path, cfg)
@@ -2526,12 +2550,50 @@ def on_closing():
             pass
     window.destroy()
 
+PROXY_PROBE_URLS = (
+    "http://cp.cloudflare.com/generate_204",
+    "http://www.gstatic.com/generate_204",
+)
+DIRECT_PROBE_URLS = (
+    "http://connect.rom.miui.com/generate_204",
+    "https://www.baidu.com",
+)
+WATCHDOG_FAIL_THRESHOLD = 4
+
+def is_singbox_core_healthy():
+    if singbox_process is None or singbox_process.poll() is not None:
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", 1080), timeout=0.5):
+            return True
+    except Exception:
+        return False
+
 def check_proxy_connectivity():
     proxies = {'http': 'http://127.0.0.1:1080', 'https': 'http://127.0.0.1:1080'}
     try:
         with create_direct_session() as session:
-            if session.get("http://cp.cloudflare.com/generate_204", proxies=proxies, timeout=5).status_code == 204:
-                return True
+            for probe_url in PROXY_PROBE_URLS:
+                try:
+                    if session.get(probe_url, proxies=proxies, timeout=5).status_code == 204:
+                        return True
+                except Exception:
+                    continue
+        return False
+    except Exception:
+        return False
+
+def check_direct_connectivity():
+    no_proxy = {"http": None, "https": None}
+    try:
+        with create_direct_session() as session:
+            for probe_url in DIRECT_PROBE_URLS:
+                try:
+                    resp = session.get(probe_url, proxies=no_proxy, timeout=4, allow_redirects=False)
+                    if 200 <= resp.status_code < 500:
+                        return True
+                except Exception:
+                    continue
         return False
     except Exception:
         return False
@@ -2539,19 +2601,29 @@ def check_proxy_connectivity():
 def connection_watchdog_thread(uuid):
     global proxy_state, window, is_manual_switching, current_protocol
     global penalized_protocol, penalty_until
-    
-    while True:
-        time.sleep(10)
 
-        if is_manual_switching:
+    fail_count = 0
+    while True:
+        time.sleep(10 if fail_count == 0 else 8)
+
+        if is_manual_switching or proxy_state != 1:
+            fail_count = 0
             continue
 
-        if proxy_state == 1:
-            if not check_proxy_connectivity():
-                time.sleep(1.5)
-                if not check_proxy_connectivity():
-                    fetch_subscription(uuid, from_watchdog=True)
-                    time.sleep(15)
+        if check_proxy_connectivity():
+            fail_count = 0
+            continue
+
+        fail_count += 1
+        if fail_count < WATCHDOG_FAIL_THRESHOLD:
+            continue
+
+        fail_count = 0
+        if not check_direct_connectivity():
+            continue
+
+        fetch_subscription(uuid, from_watchdog=True)
+        time.sleep(15)
 
 
 def show_main_window(uuid):
