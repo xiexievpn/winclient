@@ -45,7 +45,7 @@ import re
 import socks                
 import urllib3.contrib.socks
 
-CURRENT_VERSION = "3.1.11"
+CURRENT_VERSION = "3.1.12"
 SUB_DOMAIN = "sub.xiexievpn.com"
 API_ENDPOINTS = [
     "https://payapi.xiexievpn.com",
@@ -1002,13 +1002,13 @@ def _build_tun_inbound(stack=None, strict_route=None):
         "type": "tun",
         "tag": "tun-in",
         "interface_name": "xiexievpn",
-        "address": ["198.18.0.1/30"],
+        "address": ["172.19.0.1/30"],
         "mtu": 1360,
         "auto_route": True,
         "strict_route": active_strict_route if strict_route is None else bool(strict_route),
         "stack": active_tun_stack if stack is None else stack,
         "sniff": True,
-        "sniff_override_destination": False
+        "sniff_override_destination": True
     }
 
 def _atomic_write_json(target_path, data):
@@ -1054,7 +1054,7 @@ def generate_singbox_config(proxy_outbound, use_tun=None, config_path=None):
             "listen": "127.0.0.1",
             "listen_port": 10808,
             "sniff": True,
-            "sniff_override_destination": False
+            "sniff_override_destination": True
         },
         {
             "type": "mixed",
@@ -1062,7 +1062,7 @@ def generate_singbox_config(proxy_outbound, use_tun=None, config_path=None):
             "listen": "127.0.0.1",
             "listen_port": 1080,
             "sniff": True,
-            "sniff_override_destination": False
+            "sniff_override_destination": True
         }
     ])
     config_data = {
@@ -1375,7 +1375,7 @@ def parse_and_write_config_async(links_text, callback=None, skip_speed_test=Fals
             if callback and window:
                 window.after(0, lambda: callback(True))
             return
-        if force_restart and best_node["url"] == current_node_url and config_ready and proxy_state == 1 and is_singbox_core_healthy():
+        if force_restart and best_node["url"] == current_node_url and config_ready and proxy_state == 1 and is_singbox_core_healthy() and check_proxy_connectivity():
             if 'protocol_label' in globals() and protocol_label and window:
                 def _restore_label():
                     p_text = "VLESS ⚡" if current_protocol == "vless" else "HY2 🚀"
@@ -2273,19 +2273,33 @@ def _patch_tun_inbound_config(config_path, stack=None, strict_route=None):
 
     changed = False
     for inbound in cfg.get("inbounds", []):
-        if isinstance(inbound, dict) and inbound.get("type") == "tun":
-            if inbound.get("mtu") != 1360:
-                inbound["mtu"] = 1360
-                changed = True
-            if inbound.get("sniff_override_destination") is not False:
-                inbound["sniff_override_destination"] = False
-                changed = True
-            if stack is not None and inbound.get("stack") != stack:
-                inbound["stack"] = stack
-                changed = True
-            if strict_route is not None and inbound.get("strict_route") != strict_route:
-                inbound["strict_route"] = strict_route
-                changed = True
+        if isinstance(inbound, dict):
+            if inbound.get("type") == "tun":
+                if inbound.get("address") != ["172.19.0.1/30"]:
+                    inbound["address"] = ["172.19.0.1/30"]
+                    changed = True
+                if inbound.get("mtu") != 1360:
+                    inbound["mtu"] = 1360
+                    changed = True
+                if inbound.get("sniff") is not True:
+                    inbound["sniff"] = True
+                    changed = True
+                if inbound.get("sniff_override_destination") is not True:
+                    inbound["sniff_override_destination"] = True
+                    changed = True
+                if stack is not None and inbound.get("stack") != stack:
+                    inbound["stack"] = stack
+                    changed = True
+                if strict_route is not None and inbound.get("strict_route") != strict_route:
+                    inbound["strict_route"] = strict_route
+                    changed = True
+            elif inbound.get("type") == "mixed" or "sniff_override_destination" in inbound:
+                if inbound.get("sniff") is not True:
+                    inbound["sniff"] = True
+                    changed = True
+                if inbound.get("sniff_override_destination") is not True:
+                    inbound["sniff_override_destination"] = True
+                    changed = True
 
     if not changed:
         return False
@@ -2319,12 +2333,20 @@ def _ensure_config_matches_mode(config_path, use_tun):
         changed = True
     for inbound in cfg.get("inbounds", []):
         if isinstance(inbound, dict):
-            if inbound.get("type") == "tun" and inbound.get("mtu") != 1360:
-                inbound["mtu"] = 1360
-                changed = True
-            if "sniff_override_destination" in inbound and inbound.get("sniff_override_destination") is not False:
-                inbound["sniff_override_destination"] = False
-                changed = True
+            if inbound.get("type") == "tun":
+                if inbound.get("address") != ["172.19.0.1/30"]:
+                    inbound["address"] = ["172.19.0.1/30"]
+                    changed = True
+                if inbound.get("mtu") != 1360:
+                    inbound["mtu"] = 1360
+                    changed = True
+            if inbound.get("type") in ("tun", "mixed") or "sniff_override_destination" in inbound:
+                if inbound.get("sniff") is not True:
+                    inbound["sniff"] = True
+                    changed = True
+                if inbound.get("sniff_override_destination") is not True:
+                    inbound["sniff_override_destination"] = True
+                    changed = True
     if changed:
         try:
             _atomic_write_json(config_path, cfg)
@@ -2397,7 +2419,7 @@ def _launch_singbox_once(singbox_exe, config_path, timeout=15.0):
 def start_singbox_core(timeout=15.0):
     # Global TUN mode is the default when elevated (with gvisor/strict_route auto-fallback).
     # If UAC was declined, falls back cleanly to non-admin System Proxy mode on 127.0.0.1:1080.
-    global active_tun_stack, active_strict_route
+    global active_use_tun, active_tun_stack, active_strict_route
 
     singbox_exe = resource_path("sing-box.exe")
     config_path = get_config_path()
@@ -2422,6 +2444,16 @@ def start_singbox_core(timeout=15.0):
         if ok:
             if use_tun:
                 disable_win_system_proxy()
+                if sys.platform == "win32":
+                    try:
+                        subprocess.run(
+                            ["ipconfig", "/flushdns"],
+                            capture_output=True,
+                            timeout=5,
+                            creationflags=_get_create_no_window_flag()
+                        )
+                    except Exception:
+                        pass
             else:
                 try:
                     enable_win_system_proxy(WIN_SYSTEM_PROXY_ADDR)
@@ -2447,6 +2479,20 @@ def start_singbox_core(timeout=15.0):
         if not fallback_applied:
             break
         time.sleep(0.3)
+
+    if use_tun:
+        active_use_tun = False
+        _ensure_config_matches_mode(config_path, False)
+        stop_singbox_core(kill_stray=True)
+        ok, err_detail = _launch_singbox_once(singbox_exe, config_path, timeout=timeout)
+        if ok:
+            try:
+                enable_win_system_proxy(WIN_SYSTEM_PROXY_ADDR)
+            except Exception as proxy_err:
+                stop_singbox_core(kill_stray=False)
+                raise RuntimeError(f"Failed to set Windows system proxy: {proxy_err}") from proxy_err
+            return True
+        last_err = err_detail
 
     raise RuntimeError(last_err or "sing-box failed to start or local port 1080 not ready")
 
